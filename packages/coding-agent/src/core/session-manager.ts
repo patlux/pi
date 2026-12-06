@@ -17,6 +17,7 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -27,7 +28,6 @@ import {
 } from "fs";
 import { readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
-import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
@@ -465,34 +465,18 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 	return [];
 }
 
-/**
- * Build the active, compaction-aware session entry list.
- *
- * This follows the current leaf path. If the path contains compaction entries,
- * the latest compaction is represented by the compaction entry itself, followed
- * by the kept entries starting at firstKeptEntryId and all entries after the
- * compaction entry. Older summarized entries are omitted.
- */
-export function buildContextEntries(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionEntry[] {
-	const path = buildSessionPath(entries, leafId, byId);
+function buildContextEntriesFromPath(path: SessionEntry[]): SessionEntry[] {
 	let compaction: CompactionEntry | null = null;
+	let compactionIdx = -1;
 
-	for (const entry of path) {
-		if (entry.type === "compaction") {
-			compaction = entry;
+	for (let i = 0; i < path.length; i++) {
+		if (path[i].type === "compaction") {
+			compaction = path[i] as CompactionEntry;
+			compactionIdx = i;
 		}
 	}
 
-	if (!compaction) {
-		return path;
-	}
-
-	const compactionIdx = path.findIndex((entry) => entry.id === compaction.id);
-	if (compactionIdx < 0) {
+	if (!compaction || compactionIdx < 0) {
 		return path;
 	}
 
@@ -511,6 +495,22 @@ export function buildContextEntries(
 		contextEntries.push(path[i]);
 	}
 	return contextEntries;
+}
+
+/**
+ * Build the active, compaction-aware session entry list.
+ *
+ * This follows the current leaf path. If the path contains compaction entries,
+ * the latest compaction is represented by the compaction entry itself, followed
+ * by the kept entries starting at firstKeptEntryId and all entries after the
+ * compaction entry. Older summarized entries are omitted.
+ */
+export function buildContextEntries(
+	entries: SessionEntry[],
+	leafId?: string | null,
+	byId?: Map<string, SessionEntry>,
+): SessionEntry[] {
+	return buildContextEntriesFromPath(buildSessionPath(entries, leafId, byId));
 }
 
 /**
@@ -542,15 +542,9 @@ export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry 
 	});
 }
 
-/** Build provenance-preserving, compaction-aware model context. */
-export function buildSessionProjection(
-	entries: SessionEntry[],
-	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
-): SessionProjection {
-	const path = buildSessionPath(entries, leafId, byId);
+function buildSessionProjectionFromPath(path: SessionEntry[]): SessionProjection {
 	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = buildContextEntries(entries, leafId, byId);
+	const contextEntries = buildContextEntriesFromPath(path);
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
@@ -573,6 +567,15 @@ export function buildSessionProjection(
 		thinkingLevel,
 		model,
 	};
+}
+
+/** Build provenance-preserving, compaction-aware model context. */
+export function buildSessionProjection(
+	entries: SessionEntry[],
+	leafId?: string | null,
+	byId?: Map<string, SessionEntry>,
+): SessionProjection {
+	return buildSessionProjectionFromPath(buildSessionPath(entries, leafId, byId));
 }
 
 /** Build the finalized model context from the canonical session projection. */
@@ -604,10 +607,1237 @@ export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultA
 	return sessionDir;
 }
 
-const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
+const SESSION_READ_BUFFER_SIZE = 4 * 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE = 4096;
 /** Bound synchronous header discovery while allowing large cwd and custom metadata fields. */
 const MAX_SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
+
+// Pre-compaction / inactive cold payload dehydration thresholds.
+const COLD_IMAGE_DATA_MIN_CHARS = 1024;
+const COLD_TEXT_MIN_CHARS = 8 * 1024;
+const COLD_DETAILS_MIN_BYTES = 8 * 1024;
+const COLD_COMPACTION_SUMMARY_MIN_CHARS = 1024;
+const COLD_COMPACTION_DETAILS_MIN_BYTES = 2048;
+const COLD_LINE_MIN_BYTES = 1536;
+const COLD_LINE_MIN_BYTES_FOR_DETAILS = 16 * 1024;
+const STREAM_DEHYDRATE_MIN_FILE_BYTES = 256 * 1024;
+const COLD_FAST_CUSTOM_MIN_BYTES = 128;
+const COLD_FAST_CUSTOM_MSG_MIN_BYTES = 256;
+const COLD_FAST_TOOL_RESULT_MIN_BYTES = 256;
+const COLD_FAST_ASSISTANT_MIN_BYTES = 16 * 1024;
+const COLD_FD_IDLE_CLOSE_MS = 250;
+const SPAN_WINDOW_BYTES = 1024;
+
+interface EntryByteSpan {
+	offset: number;
+	length: number;
+}
+
+interface ColdEntryReader {
+	read(entryId: string, span: EntryByteSpan): SessionEntry | null;
+	clear(): void;
+}
+
+interface ColdEntryRestorer {
+	span: EntryByteSpan;
+	restore: (fresh: SessionEntry) => void;
+}
+
+interface LoadedSessionFile {
+	entries: FileEntry[];
+	spans: Map<string, EntryByteSpan>;
+	restorers: Map<string, ColdEntryRestorer>;
+	coldFastIds: Set<string>;
+	fileBytes: number;
+}
+
+const COLD_REF = Symbol("pi.coldRef");
+
+interface ColdFastRef {
+	reader: ColdEntryReader;
+	id: string;
+	span: EntryByteSpan;
+}
+
+type ColdTarget = Record<PropertyKey, unknown>;
+
+function makeColdOwnProp(target: ColdTarget, key: string, value: unknown): void {
+	Object.defineProperty(target, key, {
+		value,
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	});
+}
+
+function attachColdRef(target: ColdTarget, reader: ColdEntryReader, id: string, span: EntryByteSpan): void {
+	Object.defineProperty(target, COLD_REF, {
+		value: { reader, id, span } satisfies ColdFastRef,
+		enumerable: false,
+		writable: false,
+		configurable: true,
+	});
+}
+
+function readColdFresh(target: ColdTarget): SessionEntry | null {
+	const ref = target[COLD_REF] as ColdFastRef | undefined;
+	return ref ? ref.reader.read(ref.id, ref.span) : null;
+}
+
+function getColdCustomData(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "custom" ? fresh.data : undefined;
+}
+function setColdCustomData(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "data", value);
+}
+const COLD_CUSTOM_DATA_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdCustomData,
+	set: setColdCustomData,
+});
+
+function getColdCmContent(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "custom_message" ? fresh.content : undefined;
+}
+function setColdCmContent(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "content", value);
+}
+const COLD_CM_CONTENT_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdCmContent,
+	set: setColdCmContent,
+});
+
+function getColdCmDetails(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "custom_message" ? fresh.details : undefined;
+}
+function setColdCmDetails(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "details", value);
+}
+const COLD_CM_DETAILS_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdCmDetails,
+	set: setColdCmDetails,
+});
+
+function getColdMsgContent(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "message" ? (fresh.message as unknown as Record<string, unknown>).content : undefined;
+}
+function setColdMsgContent(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "content", value);
+}
+const COLD_MSG_CONTENT_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdMsgContent,
+	set: setColdMsgContent,
+});
+
+function getColdMsgDetails(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "message" ? (fresh.message as unknown as Record<string, unknown>).details : undefined;
+}
+function setColdMsgDetails(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "details", value);
+}
+const COLD_MSG_DETAILS_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdMsgDetails,
+	set: setColdMsgDetails,
+});
+
+function getColdCompactionSummary(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "compaction" ? fresh.summary : undefined;
+}
+function setColdCompactionSummary(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "summary", value);
+}
+const COLD_COMPACTION_SUMMARY_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdCompactionSummary,
+	set: setColdCompactionSummary,
+});
+
+function getColdCompactionDetails(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "compaction" ? fresh.details : undefined;
+}
+function setColdCompactionDetails(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "details", value);
+}
+const COLD_COMPACTION_DETAILS_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdCompactionDetails,
+	set: setColdCompactionDetails,
+});
+
+function getColdCompactionSystemMessage(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "compaction" ? fresh.systemMessage : undefined;
+}
+function setColdCompactionSystemMessage(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "systemMessage", value);
+}
+const COLD_COMPACTION_SYSTEM_MSG_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdCompactionSystemMessage,
+	set: setColdCompactionSystemMessage,
+});
+
+function getColdBranchSummary(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "branch_summary" ? fresh.summary : undefined;
+}
+function setColdBranchSummary(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "summary", value);
+}
+const COLD_BRANCH_SUMMARY_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdBranchSummary,
+	set: setColdBranchSummary,
+});
+
+function getColdBranchDetails(this: ColdTarget): unknown {
+	const fresh = readColdFresh(this);
+	return fresh && fresh.type === "branch_summary" ? fresh.details : undefined;
+}
+function setColdBranchDetails(this: ColdTarget, value: unknown): void {
+	makeColdOwnProp(this, "details", value);
+}
+const COLD_BRANCH_DETAILS_DESC: PropertyDescriptor = Object.freeze({
+	enumerable: true,
+	configurable: true,
+	get: getColdBranchDetails,
+	set: setColdBranchDetails,
+});
+
+function restoreColdPropIfMatching(
+	target: ColdTarget,
+	key: string,
+	expectedGetter: (this: ColdTarget) => unknown,
+	value: unknown,
+): void {
+	const desc = Object.getOwnPropertyDescriptor(target, key);
+	if (desc?.get === expectedGetter) {
+		makeColdOwnProp(target, key, value);
+	}
+}
+
+function rehydrateColdFastEntry(entry: SessionEntry, fresh: SessionEntry): void {
+	if (entry.type === "custom" && fresh.type === "custom") {
+		const target = entry as unknown as ColdTarget;
+		restoreColdPropIfMatching(target, "data", getColdCustomData, fresh.data);
+		delete target[COLD_REF];
+	} else if (entry.type === "custom_message" && fresh.type === "custom_message") {
+		const target = entry as unknown as ColdTarget;
+		restoreColdPropIfMatching(target, "content", getColdCmContent, fresh.content);
+		restoreColdPropIfMatching(target, "details", getColdCmDetails, fresh.details);
+		delete target[COLD_REF];
+	} else if (entry.type === "message" && fresh.type === "message") {
+		const target = entry.message as unknown as ColdTarget;
+		const freshMsg = fresh.message as unknown as Record<string, unknown>;
+		restoreColdPropIfMatching(target, "content", getColdMsgContent, freshMsg.content);
+		restoreColdPropIfMatching(target, "details", getColdMsgDetails, freshMsg.details);
+		delete target[COLD_REF];
+	} else if (entry.type === "compaction" && fresh.type === "compaction") {
+		const target = entry as unknown as ColdTarget;
+		restoreColdPropIfMatching(target, "summary", getColdCompactionSummary, fresh.summary);
+		restoreColdPropIfMatching(target, "details", getColdCompactionDetails, fresh.details);
+		restoreColdPropIfMatching(target, "systemMessage", getColdCompactionSystemMessage, fresh.systemMessage);
+		delete target[COLD_REF];
+	} else if (entry.type === "branch_summary" && fresh.type === "branch_summary") {
+		const target = entry as unknown as ColdTarget;
+		restoreColdPropIfMatching(target, "summary", getColdBranchSummary, fresh.summary);
+		restoreColdPropIfMatching(target, "details", getColdBranchDetails, fresh.details);
+		delete target[COLD_REF];
+	}
+}
+
+// Pre-allocated ASCII needles for zero-parse cold entry extraction.
+const PREFIX_CUSTOM = Buffer.from('{"type":"custom","customType":"');
+const NEEDLE_DATA = Buffer.from(',"data":');
+const PREFIX_CM = Buffer.from('{"type":"custom_message","customType":"');
+const NEEDLE_CONTENT = Buffer.from(',"content":');
+const NEEDLE_COMMA_ID = Buffer.from(',"id":"');
+const NEEDLE_COMMA_PARENT_ID = Buffer.from(',"parentId":');
+const NEEDLE_COMMA_TIMESTAMP = Buffer.from(',"timestamp":"');
+const NEEDLE_COMMA_DISPLAY = Buffer.from(',"display":');
+const NEEDLE_DISPLAY_TRUE_DETAILS = Buffer.from(',"display":true,"details":');
+const NEEDLE_DISPLAY_FALSE_DETAILS = Buffer.from(',"display":false,"details":');
+const PREFIX_MSG = Buffer.from('{"type":"message","id":"');
+const NEEDLE_MSG_TOOL_ROLE = Buffer.from(',"message":{"role":"toolResult","toolCallId":"');
+const NEEDLE_COMMA_TOOL_NAME = Buffer.from(',"toolName":"');
+const NEEDLE_ASST_ROLE = Buffer.from(',"message":{"role":"assistant","content":[');
+const NEEDLE_CONTENT_ARR = Buffer.from(',"content":[');
+const NEEDLE_IS_ERROR = Buffer.from(',"isError":');
+const NEEDLE_DURATION_MS = Buffer.from(',"durationMs":');
+const NEEDLE_NUM_TIMESTAMP = Buffer.from(',"timestamp":');
+const NEEDLE_TOOL_DETAILS = Buffer.from('],"details":');
+const NEEDLE_ASST_API = Buffer.from('],"api":"');
+const PREFIX_COMPACTION = Buffer.from('{"type":"compaction","id":"');
+const NEEDLE_COMMA_SUMMARY = Buffer.from(',"summary":"');
+const NEEDLE_FIRST_KEPT = Buffer.from('","firstKeptEntryId":"');
+const NEEDLE_TOKENS_BEFORE = Buffer.from(',"tokensBefore":');
+const NEEDLE_COMP_DETAILS = Buffer.from(',"details":');
+const NEEDLE_COMP_USAGE = Buffer.from(',"usage":{"input":');
+const NEEDLE_COMP_SYSMSG = Buffer.from(',"systemMessage":{"role":"system",');
+const COLD_FAST_COMPACTION_MIN_BYTES = 1536;
+
+function bufferStartsWith(buf: Buffer, end: number, prefix: Buffer): boolean {
+	if (end < prefix.length) return false;
+	for (let i = 0; i < prefix.length; i++) {
+		if (buf[i] !== prefix[i]) return false;
+	}
+	return true;
+}
+
+function bufferMatchesAt(buf: Buffer, offset: number, end: number, needle: Buffer): boolean {
+	if (offset + needle.length > end) return false;
+	for (let i = 0; i < needle.length; i++) {
+		if (buf[offset + i] !== needle[i]) return false;
+	}
+	return true;
+}
+
+function isJsonValueStartByte(b: number): boolean {
+	return (
+		b === 0x7b || // {
+		b === 0x5b || // [
+		b === 0x22 || // "
+		b === 0x74 || // t
+		b === 0x66 || // f
+		b === 0x6e || // n
+		b === 0x2d || // -
+		(b >= 0x30 && b <= 0x39)
+	);
+}
+
+/** Parse a JSON string starting at the opening quote `openQuoteIdx`. Returns value and closing quote index. */
+function parseJsonStringAt(
+	buf: Buffer,
+	openQuoteIdx: number,
+	limit: number,
+): { value: string; closeQuoteIdx: number } | null {
+	if (openQuoteIdx >= limit || buf[openQuoteIdx] !== 0x22) return null;
+	let hasEscape = false;
+	for (let i = openQuoteIdx + 1; i < limit; i++) {
+		const b = buf[i];
+		if (b === 0x5c) {
+			hasEscape = true;
+			i++;
+			continue;
+		}
+		if (b === 0x22) {
+			if (!hasEscape) {
+				return { value: buf.toString("utf8", openQuoteIdx + 1, i), closeQuoteIdx: i };
+			}
+			try {
+				const parsed = JSON.parse(buf.toString("utf8", openQuoteIdx, i + 1));
+				if (typeof parsed !== "string") return null;
+				return { value: parsed, closeQuoteIdx: i };
+			} catch {
+				return null;
+			}
+		}
+		if (b < 0x20) return null;
+	}
+	return null;
+}
+
+/** Parse `,"parentId":(null|"..."),"timestamp":"..."` starting at `offset`. Returns next index after timestamp's closing quote. */
+function parseParentIdAndTimestamp(
+	buf: Buffer,
+	offset: number,
+	limit: number,
+): { parentId: string | null; timestamp: string; nextOffset: number } | null {
+	if (!bufferMatchesAt(buf, offset, limit, NEEDLE_COMMA_PARENT_ID)) return null;
+	let pos = offset + NEEDLE_COMMA_PARENT_ID.length;
+	let parentId: string | null;
+	if (
+		pos + 4 <= limit &&
+		buf[pos] === 0x6e &&
+		buf[pos + 1] === 0x75 &&
+		buf[pos + 2] === 0x6c &&
+		buf[pos + 3] === 0x6c
+	) {
+		parentId = null;
+		pos += 4;
+	} else {
+		const pid = parseJsonStringAt(buf, pos, limit);
+		if (!pid) return null;
+		parentId = pid.value;
+		pos = pid.closeQuoteIdx + 1;
+	}
+	if (!bufferMatchesAt(buf, pos, limit, NEEDLE_COMMA_TIMESTAMP)) return null;
+	const ts = parseJsonStringAt(buf, pos + NEEDLE_COMMA_TIMESTAMP.length - 1, limit);
+	if (!ts) return null;
+	return { parentId, timestamp: ts.value, nextOffset: ts.closeQuoteIdx + 1 };
+}
+
+/** Parse `,"id":"...","parentId":(null|"..."),"timestamp":"..."}` ending strictly at `end`. */
+function parseIdParentTsTail(
+	buf: Buffer,
+	commaIdIdx: number,
+	end: number,
+): { id: string; parentId: string | null; timestamp: string } | null {
+	if (!bufferMatchesAt(buf, commaIdIdx, end, NEEDLE_COMMA_ID)) return null;
+	const idStr = parseJsonStringAt(buf, commaIdIdx + NEEDLE_COMMA_ID.length - 1, end);
+	if (!idStr) return null;
+	const rest = parseParentIdAndTimestamp(buf, idStr.closeQuoteIdx + 1, end);
+	if (!rest || rest.nextOffset !== end - 1 || buf[end - 1] !== 0x7d) return null;
+	return { id: idStr.value, parentId: rest.parentId, timestamp: rest.timestamp };
+}
+
+/** Parse `true` or `false` at `pos`. */
+function parseBoolAt(buf: Buffer, pos: number, limit: number): { value: boolean; nextOffset: number } | null {
+	if (
+		pos + 4 <= limit &&
+		buf[pos] === 0x74 &&
+		buf[pos + 1] === 0x72 &&
+		buf[pos + 2] === 0x75 &&
+		buf[pos + 3] === 0x65
+	) {
+		return { value: true, nextOffset: pos + 4 };
+	}
+	if (
+		pos + 5 <= limit &&
+		buf[pos] === 0x66 &&
+		buf[pos + 1] === 0x61 &&
+		buf[pos + 2] === 0x6c &&
+		buf[pos + 3] === 0x73 &&
+		buf[pos + 4] === 0x65
+	) {
+		return { value: false, nextOffset: pos + 5 };
+	}
+	return null;
+}
+
+/** Parse a non-negative JSON number (integer or decimal) at `pos`. */
+function parseNonNegNumberAt(buf: Buffer, pos: number, limit: number): { value: number; nextOffset: number } | null {
+	if (pos >= limit) return null;
+	let i = pos;
+	let hasDot = false;
+	while (i < limit) {
+		const b = buf[i];
+		if (b >= 0x30 && b <= 0x39) {
+			i++;
+		} else if (b === 0x2e && !hasDot && i > pos) {
+			hasDot = true;
+			i++;
+		} else {
+			break;
+		}
+	}
+	if (i === pos || (hasDot && buf[i - 1] === 0x2e)) return null;
+	const val = Number(buf.toString("ascii", pos, i));
+	if (!Number.isFinite(val)) return null;
+	return { value: val, nextOffset: i };
+}
+
+/** Parse a non-negative integer literal at `pos`. */
+function parseNonNegIntAt(buf: Buffer, pos: number, limit: number): { value: number; nextOffset: number } | null {
+	if (pos >= limit) return null;
+	let i = pos;
+	let val = 0;
+	while (i < limit) {
+		const b = buf[i];
+		if (b < 0x30 || b > 0x39) break;
+		val = val * 10 + (b - 0x30);
+		i++;
+	}
+	if (i === pos || !Number.isSafeInteger(val)) return null;
+	return { value: val, nextOffset: i };
+}
+
+function isExactKeys(obj: Record<string, unknown>, expected: readonly string[]): boolean {
+	const keys = Object.keys(obj);
+	if (keys.length !== expected.length) return false;
+	for (let i = 0; i < expected.length; i++) {
+		if (keys[i] !== expected[i]) return false;
+	}
+	return true;
+}
+
+const KEYS_USAGE_FROMHOOK = ["usage", "fromHook"] as const;
+
+function parseTailObject(tailBuf: Buffer, start: number, end: number): Record<string, unknown> | null {
+	try {
+		const parsed = JSON.parse(`{${tailBuf.toString("utf8", start, end)}`);
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+/** Find first unescaped occurrence of `needle` (starting with closing `"`) inside a JSON string starting at `searchStart`. */
+function findUnescapedStringBoundary(buf: Buffer, searchStart: number, end: number, needle: Buffer): number {
+	let pos = searchStart;
+	while (pos < end) {
+		const idx = buf.subarray(pos, end).indexOf(needle);
+		if (idx === -1) return -1;
+		const abs = pos + idx;
+		let backslashes = 0;
+		for (let k = abs - 1; k >= searchStart && buf[k] === 0x5c; k--) {
+			backslashes++;
+		}
+		if ((backslashes & 1) === 0) return abs;
+		pos = abs + 1;
+	}
+	return -1;
+}
+
+/**
+ * Fast zero-parse constructor for common large JSONL entries during streaming load.
+ * Validates exact head/tail structure so own keys, property order, values, JSON.stringify,
+ * and structuredClone match full JSON.parse() bit-for-bit, returning null on any deviation.
+ */
+function tryParseColdEntryFast(
+	headBuf: Buffer,
+	headEnd: number,
+	tailBuf: Buffer,
+	tailEnd: number,
+	totalLength: number,
+	fullBuf: Buffer | null,
+	fullEnd: number,
+	sawToolDetails: boolean,
+	span: EntryByteSpan,
+	reader: ColdEntryReader,
+): SessionEntry | null {
+	if (totalLength < COLD_FAST_CUSTOM_MIN_BYTES) return null;
+	if (headEnd < 32 || tailEnd < 16) return null;
+	if (headBuf[0] !== 0x7b || tailBuf[tailEnd - 1] !== 0x7d) return null;
+
+	// Fast dispatch on first byte of `"type":"<X>` (index 9).
+	const typeByte = headBuf[9];
+
+	// 1. Custom & custom_message & compaction entries (type starts with 'c' = 0x63)
+	if (typeByte === 0x63) {
+		// 1a. Custom entries: {"type":"custom","customType":"...","data":...,"id":"...","parentId":...,"timestamp":"..."}
+		if (bufferStartsWith(headBuf, headEnd, PREFIX_CUSTOM)) {
+			const ct = parseJsonStringAt(headBuf, PREFIX_CUSTOM.length - 1, Math.min(headEnd, 512));
+			if (!ct) return null;
+			const afterCt = ct.closeQuoteIdx + 1;
+			if (!bufferMatchesAt(headBuf, afterCt, headEnd, NEEDLE_DATA)) return null;
+			const dataStart = afterCt + NEEDLE_DATA.length;
+			if (dataStart >= headEnd || !isJsonValueStartByte(headBuf[dataStart])) return null;
+
+			const tailSearchStart = Math.max(0, tailEnd - 180);
+			const relIdIdx = tailBuf.subarray(tailSearchStart, tailEnd).lastIndexOf(NEEDLE_COMMA_ID);
+			if (relIdIdx === -1) return null;
+			const idIdx = tailSearchStart + relIdIdx;
+			if (fullBuf && idIdx <= dataStart) return null;
+
+			const tail = parseIdParentTsTail(tailBuf, idIdx, tailEnd);
+			if (!tail) return null;
+
+			const entry: ColdTarget = { type: "custom", customType: ct.value };
+			Object.defineProperty(entry, "data", COLD_CUSTOM_DATA_DESC);
+			entry.id = tail.id;
+			entry.parentId = tail.parentId;
+			entry.timestamp = tail.timestamp;
+			attachColdRef(entry, reader, tail.id, span);
+			return entry as unknown as SessionEntry;
+		}
+
+		// 1b. Custom message entries: {"type":"custom_message","customType":"...","content":...,"display":bool,(details?,)"id":...}
+		if (totalLength >= COLD_FAST_CUSTOM_MSG_MIN_BYTES && bufferStartsWith(headBuf, headEnd, PREFIX_CM)) {
+			const ct = parseJsonStringAt(headBuf, PREFIX_CM.length - 1, Math.min(headEnd, 512));
+			if (!ct) return null;
+			const afterCt = ct.closeQuoteIdx + 1;
+			if (!bufferMatchesAt(headBuf, afterCt, headEnd, NEEDLE_CONTENT)) return null;
+			const contentStart = afterCt + NEEDLE_CONTENT.length;
+			if (contentStart >= headEnd || (headBuf[contentStart] !== 0x22 && headBuf[contentStart] !== 0x5b)) return null;
+
+			// Case A: no details (tail ends with ,"display":bool,"id":"...","parentId":...,"timestamp":"..."})
+			const dispSearchStart = Math.max(0, tailEnd - 200);
+			const relDispIdx = tailBuf.subarray(dispSearchStart, tailEnd).lastIndexOf(NEEDLE_COMMA_DISPLAY);
+			if (relDispIdx !== -1) {
+				const dispIdx = dispSearchStart + relDispIdx;
+				const prevByte = dispIdx > 0 ? tailBuf[dispIdx - 1] : 0;
+				if ((prevByte === 0x22 || prevByte === 0x5d) && (!fullBuf || dispIdx > contentStart)) {
+					const boolParsed = parseBoolAt(tailBuf, dispIdx + NEEDLE_COMMA_DISPLAY.length, tailEnd);
+					if (boolParsed) {
+						const tail = parseIdParentTsTail(tailBuf, boolParsed.nextOffset, tailEnd);
+						if (tail) {
+							const entry: ColdTarget = { type: "custom_message", customType: ct.value };
+							Object.defineProperty(entry, "content", COLD_CM_CONTENT_DESC);
+							entry.display = boolParsed.value;
+							entry.id = tail.id;
+							entry.parentId = tail.parentId;
+							entry.timestamp = tail.timestamp;
+							attachColdRef(entry, reader, tail.id, span);
+							return entry as unknown as SessionEntry;
+						}
+					}
+				}
+			}
+
+			// Case B: with details — requires fullBuf to locate unique ,"display":(true|false),"details":
+			if (!fullBuf) return null;
+			const idSearchStart = Math.max(contentStart + 1, fullEnd - 180);
+			const relIdIdx = fullBuf.subarray(idSearchStart, fullEnd).lastIndexOf(NEEDLE_COMMA_ID);
+			if (relIdIdx === -1) return null;
+			const idIdx = idSearchStart + relIdIdx;
+			const tail = parseIdParentTsTail(fullBuf, idIdx, fullEnd);
+			if (!tail) return null;
+
+			const middle = fullBuf.subarray(contentStart, idIdx);
+			const trueFirst = middle.indexOf(NEEDLE_DISPLAY_TRUE_DETAILS);
+			const falseFirst = middle.indexOf(NEEDLE_DISPLAY_FALSE_DETAILS);
+			if ((trueFirst !== -1) === (falseFirst !== -1)) return null;
+			let display: boolean;
+			let matchRel: number;
+			if (trueFirst !== -1) {
+				if (middle.lastIndexOf(NEEDLE_DISPLAY_TRUE_DETAILS) !== trueFirst) return null;
+				display = true;
+				matchRel = trueFirst;
+			} else {
+				if (middle.lastIndexOf(NEEDLE_DISPLAY_FALSE_DETAILS) !== falseFirst) return null;
+				display = false;
+				matchRel = falseFirst;
+			}
+			if (matchRel <= 0) return null;
+			const beforeDisp = fullBuf[contentStart + matchRel - 1];
+			if (beforeDisp !== 0x22 && beforeDisp !== 0x5d) return null;
+
+			const entry: ColdTarget = { type: "custom_message", customType: ct.value };
+			Object.defineProperty(entry, "content", COLD_CM_CONTENT_DESC);
+			entry.display = display;
+			Object.defineProperty(entry, "details", COLD_CM_DETAILS_DESC);
+			entry.id = tail.id;
+			entry.parentId = tail.parentId;
+			entry.timestamp = tail.timestamp;
+			attachColdRef(entry, reader, tail.id, span);
+			return entry as unknown as SessionEntry;
+		}
+
+		// 1c. Compaction entries (>= 1.5 KiB, contiguous buffer)
+		if (
+			fullBuf &&
+			totalLength >= COLD_FAST_COMPACTION_MIN_BYTES &&
+			bufferStartsWith(fullBuf, fullEnd, PREFIX_COMPACTION)
+		) {
+			const idStr = parseJsonStringAt(fullBuf, PREFIX_COMPACTION.length - 1, Math.min(fullEnd, 256));
+			if (!idStr) return null;
+			const baseMeta = parseParentIdAndTimestamp(fullBuf, idStr.closeQuoteIdx + 1, Math.min(fullEnd, 512));
+			if (!baseMeta || !bufferMatchesAt(fullBuf, baseMeta.nextOffset, fullEnd, NEEDLE_COMMA_SUMMARY)) return null;
+			const summaryContentStart = baseMeta.nextOffset + NEEDLE_COMMA_SUMMARY.length;
+			const firstKeptBoundary = findUnescapedStringBoundary(
+				fullBuf,
+				summaryContentStart,
+				fullEnd,
+				NEEDLE_FIRST_KEPT,
+			);
+			if (firstKeptBoundary === -1) return null;
+			const firstKeptStr = parseJsonStringAt(
+				fullBuf,
+				firstKeptBoundary + NEEDLE_FIRST_KEPT.length - 1,
+				Math.min(fullEnd, firstKeptBoundary + 256),
+			);
+			if (!firstKeptStr) return null;
+			const afterFirstKept = firstKeptStr.closeQuoteIdx + 1;
+			if (!bufferMatchesAt(fullBuf, afterFirstKept, fullEnd, NEEDLE_TOKENS_BEFORE)) return null;
+			const tokensParsed = parseNonNegIntAt(fullBuf, afterFirstKept + NEEDLE_TOKENS_BEFORE.length, fullEnd);
+			if (!tokensParsed) return null;
+
+			const afterTokens = tokensParsed.nextOffset;
+			if (afterTokens === fullEnd - 1 && fullBuf[afterTokens] === 0x7d) {
+				const entry: ColdTarget = {
+					type: "compaction",
+					id: idStr.value,
+					parentId: baseMeta.parentId,
+					timestamp: baseMeta.timestamp,
+				};
+				Object.defineProperty(entry, "summary", COLD_COMPACTION_SUMMARY_DESC);
+				entry.firstKeptEntryId = firstKeptStr.value;
+				entry.tokensBefore = tokensParsed.value;
+				attachColdRef(entry, reader, idStr.value, span);
+				return entry as unknown as SessionEntry;
+			}
+
+			if (!bufferMatchesAt(fullBuf, afterTokens, fullEnd, NEEDLE_COMP_DETAILS)) return null;
+			const detailsStart = afterTokens + NEEDLE_COMP_DETAILS.length;
+
+			// Optional trailing ,"systemMessage":{"role":"system",...}}
+			const sysMsgRel = fullBuf.subarray(detailsStart, fullEnd).lastIndexOf(NEEDLE_COMP_SYSMSG);
+			const hasSysMsg = sysMsgRel !== -1;
+			const usageEndLimit = hasSysMsg ? detailsStart + sysMsgRel : fullEnd - 1;
+			if (usageEndLimit <= detailsStart) return null;
+			const usageSearchStart = Math.max(detailsStart, usageEndLimit - 320);
+			const usageRel = fullBuf.subarray(usageSearchStart, usageEndLimit).lastIndexOf(NEEDLE_COMP_USAGE);
+			if (usageRel === -1) return null;
+			const usageIdx = usageSearchStart + usageRel;
+			const usageTailJson = hasSysMsg
+				? `{${fullBuf.toString("utf8", usageIdx + 1, usageEndLimit)}}`
+				: `{${fullBuf.toString("utf8", usageIdx + 1, fullEnd)}`;
+			let usageTail: Record<string, unknown>;
+			try {
+				usageTail = JSON.parse(usageTailJson) as Record<string, unknown>;
+			} catch {
+				return null;
+			}
+			if (
+				!usageTail ||
+				typeof usageTail !== "object" ||
+				!isExactKeys(usageTail, KEYS_USAGE_FROMHOOK) ||
+				!usageTail.usage ||
+				typeof usageTail.usage !== "object" ||
+				typeof usageTail.fromHook !== "boolean"
+			) {
+				return null;
+			}
+
+			const entry: ColdTarget = {
+				type: "compaction",
+				id: idStr.value,
+				parentId: baseMeta.parentId,
+				timestamp: baseMeta.timestamp,
+			};
+			Object.defineProperty(entry, "summary", COLD_COMPACTION_SUMMARY_DESC);
+			entry.firstKeptEntryId = firstKeptStr.value;
+			entry.tokensBefore = tokensParsed.value;
+			Object.defineProperty(entry, "details", COLD_COMPACTION_DETAILS_DESC);
+			entry.usage = usageTail.usage;
+			entry.fromHook = usageTail.fromHook;
+			if (hasSysMsg) {
+				Object.defineProperty(entry, "systemMessage", COLD_COMPACTION_SYSTEM_MSG_DESC);
+			}
+			attachColdRef(entry, reader, idStr.value, span);
+			return entry as unknown as SessionEntry;
+		}
+		return null;
+	}
+
+	// 2. Message entries (type starts with 'm' = 0x6d: toolResult >= 256B, assistant >= 16KiB)
+	if (
+		typeByte === 0x6d &&
+		totalLength >= COLD_FAST_TOOL_RESULT_MIN_BYTES &&
+		tailEnd >= 2 &&
+		tailBuf[tailEnd - 2] === 0x7d &&
+		bufferStartsWith(headBuf, headEnd, PREFIX_MSG)
+	) {
+		const headLimit = Math.min(headEnd, 768);
+		const idStr = parseJsonStringAt(headBuf, PREFIX_MSG.length - 1, headLimit);
+		if (!idStr) return null;
+		const baseMeta = parseParentIdAndTimestamp(headBuf, idStr.closeQuoteIdx + 1, headLimit);
+		if (!baseMeta) return null;
+		const afterTs = baseMeta.nextOffset;
+
+		// 2a. toolResult: ,"message":{"role":"toolResult","toolCallId":"...","toolName":"...","content":[
+		if (bufferMatchesAt(headBuf, afterTs, headLimit, NEEDLE_MSG_TOOL_ROLE)) {
+			const tcId = parseJsonStringAt(headBuf, afterTs + NEEDLE_MSG_TOOL_ROLE.length - 1, headLimit);
+			if (!tcId) return null;
+			const afterTcId = tcId.closeQuoteIdx + 1;
+			if (!bufferMatchesAt(headBuf, afterTcId, headLimit, NEEDLE_COMMA_TOOL_NAME)) return null;
+			const toolName = parseJsonStringAt(headBuf, afterTcId + NEEDLE_COMMA_TOOL_NAME.length - 1, headLimit);
+			if (!toolName) return null;
+			const contentComma = toolName.closeQuoteIdx + 1;
+			if (!bufferMatchesAt(headBuf, contentComma, headLimit, NEEDLE_CONTENT_ARR)) return null;
+			const contentBodyStart = contentComma + NEEDLE_CONTENT_ARR.length;
+
+			const tailSearchStart = Math.max(0, tailEnd - 128);
+			const relErrIdx = tailBuf.subarray(tailSearchStart, tailEnd - 1).lastIndexOf(NEEDLE_IS_ERROR);
+			if (relErrIdx === -1) return null;
+			const isErrIdx = tailSearchStart + relErrIdx;
+			if (fullBuf && isErrIdx <= contentBodyStart) return null;
+
+			const isErrParsed = parseBoolAt(tailBuf, isErrIdx + NEEDLE_IS_ERROR.length, tailEnd - 1);
+			if (!isErrParsed) return null;
+			let afterErr = isErrParsed.nextOffset;
+			let durationMs: number | undefined;
+			if (bufferMatchesAt(tailBuf, afterErr, tailEnd - 1, NEEDLE_DURATION_MS)) {
+				const durParsed = parseNonNegNumberAt(tailBuf, afterErr + NEEDLE_DURATION_MS.length, tailEnd - 1);
+				if (!durParsed) return null;
+				durationMs = durParsed.value;
+				afterErr = durParsed.nextOffset;
+			}
+			if (!bufferMatchesAt(tailBuf, afterErr, tailEnd - 1, NEEDLE_NUM_TIMESTAMP)) return null;
+			const msgTs = parseNonNegIntAt(tailBuf, afterErr + NEEDLE_NUM_TIMESTAMP.length, tailEnd - 1);
+			// Any trailing field such as "usage" will make nextOffset !== tailEnd - 2, triggering fallback.
+			if (!msgTs || msgTs.nextOffset !== tailEnd - 2) return null;
+
+			let hasDetails: boolean;
+			if (fullBuf) {
+				hasDetails = fullBuf.subarray(contentBodyStart, isErrIdx).indexOf(NEEDLE_TOOL_DETAILS) !== -1;
+				if (!hasDetails && fullBuf[isErrIdx - 1] !== 0x5d) return null;
+			} else {
+				hasDetails = sawToolDetails;
+				if (!hasDetails && (isErrIdx <= 0 || tailBuf[isErrIdx - 1] !== 0x5d)) return null;
+			}
+
+			const targetMsg: ColdTarget = {
+				role: "toolResult",
+				toolCallId: tcId.value,
+				toolName: toolName.value,
+			};
+			Object.defineProperty(targetMsg, "content", COLD_MSG_CONTENT_DESC);
+			if (hasDetails) {
+				Object.defineProperty(targetMsg, "details", COLD_MSG_DETAILS_DESC);
+			}
+			targetMsg.isError = isErrParsed.value;
+			if (durationMs !== undefined) {
+				targetMsg.durationMs = durationMs;
+			}
+			targetMsg.timestamp = msgTs.value;
+			attachColdRef(targetMsg, reader, idStr.value, span);
+			return {
+				type: "message",
+				id: idStr.value,
+				parentId: baseMeta.parentId,
+				timestamp: baseMeta.timestamp,
+				message: targetMsg,
+			} as unknown as SessionEntry;
+		}
+
+		// 2b. Very large assistant message (>= 16 KiB)
+		if (
+			totalLength >= COLD_FAST_ASSISTANT_MIN_BYTES &&
+			bufferMatchesAt(headBuf, afterTs, headLimit, NEEDLE_ASST_ROLE)
+		) {
+			const apiIdx = tailBuf.subarray(0, tailEnd - 1).lastIndexOf(NEEDLE_ASST_API);
+			if (apiIdx === -1) return null;
+			const tailObj = parseTailObject(tailBuf, apiIdx + 2, tailEnd - 1);
+			if (
+				!tailObj ||
+				typeof tailObj.api !== "string" ||
+				typeof tailObj.provider !== "string" ||
+				typeof tailObj.model !== "string" ||
+				!tailObj.usage ||
+				typeof tailObj.usage !== "object" ||
+				typeof tailObj.timestamp !== "number"
+			) {
+				return null;
+			}
+
+			const targetMsg: ColdTarget = { role: "assistant" };
+			Object.defineProperty(targetMsg, "content", COLD_MSG_CONTENT_DESC);
+			for (const [k, v] of Object.entries(tailObj)) {
+				targetMsg[k] = v;
+			}
+			attachColdRef(targetMsg, reader, idStr.value, span);
+			return {
+				type: "message",
+				id: idStr.value,
+				parentId: baseMeta.parentId,
+				timestamp: baseMeta.timestamp,
+				message: targetMsg,
+			} as unknown as SessionEntry;
+		}
+	}
+
+	return null;
+}
+
+function dehydrateZeroClosureEntry(entry: SessionEntry, span: EntryByteSpan, reader: ColdEntryReader): boolean {
+	if (entry.type === "compaction") {
+		const target = entry as unknown as ColdTarget;
+		let dehydrated = false;
+		const sumDesc = Object.getOwnPropertyDescriptor(target, "summary");
+		if (
+			sumDesc?.configurable &&
+			typeof sumDesc.get !== "function" &&
+			typeof entry.summary === "string" &&
+			entry.summary.length > COLD_COMPACTION_SUMMARY_MIN_CHARS
+		) {
+			Object.defineProperty(target, "summary", COLD_COMPACTION_SUMMARY_DESC);
+			dehydrated = true;
+		}
+		const detDesc = Object.getOwnPropertyDescriptor(target, "details");
+		if (
+			detDesc?.configurable &&
+			typeof detDesc.get !== "function" &&
+			entry.details !== undefined &&
+			exceedsEstimatedBytes(entry.details, COLD_COMPACTION_DETAILS_MIN_BYTES)
+		) {
+			Object.defineProperty(target, "details", COLD_COMPACTION_DETAILS_DESC);
+			dehydrated = true;
+		}
+		const sysDesc = Object.getOwnPropertyDescriptor(target, "systemMessage");
+		if (sysDesc?.configurable && typeof sysDesc.get !== "function" && entry.systemMessage !== undefined) {
+			Object.defineProperty(target, "systemMessage", COLD_COMPACTION_SYSTEM_MSG_DESC);
+			dehydrated = true;
+		}
+		if (dehydrated) {
+			attachColdRef(target, reader, entry.id, span);
+			return true;
+		}
+		return false;
+	}
+	if (entry.type === "branch_summary") {
+		const target = entry as unknown as ColdTarget;
+		let dehydrated = false;
+		const sumDesc = Object.getOwnPropertyDescriptor(target, "summary");
+		if (
+			sumDesc?.configurable &&
+			typeof sumDesc.get !== "function" &&
+			typeof entry.summary === "string" &&
+			entry.summary.length > COLD_TEXT_MIN_CHARS
+		) {
+			Object.defineProperty(target, "summary", COLD_BRANCH_SUMMARY_DESC);
+			dehydrated = true;
+		}
+		const detDesc = Object.getOwnPropertyDescriptor(target, "details");
+		if (
+			detDesc?.configurable &&
+			typeof detDesc.get !== "function" &&
+			entry.details !== undefined &&
+			exceedsEstimatedBytes(entry.details, COLD_DETAILS_MIN_BYTES)
+		) {
+			Object.defineProperty(target, "details", COLD_BRANCH_DETAILS_DESC);
+			dehydrated = true;
+		}
+		if (dehydrated) {
+			attachColdRef(target, reader, entry.id, span);
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+function exceedsEstimatedBytes(value: unknown, limit: number): boolean {
+	let bytes = 0;
+	const stack: unknown[] = [value];
+	const seen = new Set<unknown>();
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (current === null || current === undefined) {
+			bytes += 4;
+		} else if (typeof current === "string") {
+			bytes += current.length + 2;
+		} else if (typeof current === "number" || typeof current === "boolean") {
+			bytes += 8;
+		} else if (typeof current === "object") {
+			if (seen.has(current)) continue;
+			seen.add(current);
+			if (Array.isArray(current)) {
+				bytes += 2;
+				for (let i = 0; i < current.length; i++) {
+					stack.push(current[i]);
+				}
+			} else {
+				bytes += 2;
+				for (const [k, v] of Object.entries(current as Record<string, unknown>)) {
+					bytes += k.length + 4;
+					if (bytes >= limit) return true;
+					stack.push(v);
+				}
+			}
+		}
+		if (bytes >= limit) return true;
+	}
+	return false;
+}
+
+function readEntryFromFd(fd: number, span: EntryByteSpan, expectedId: string): SessionEntry | null {
+	const buffer = Buffer.allocUnsafe(span.length);
+	let totalRead = 0;
+	while (totalRead < span.length) {
+		const bytesRead = readSync(fd, buffer, totalRead, span.length - totalRead, span.offset + totalRead);
+		if (bytesRead === 0) break;
+		totalRead += bytesRead;
+	}
+	if (totalRead !== span.length) return null;
+	const parsed = parseSessionEntryLine(buffer.toString("utf8"));
+	if (!parsed || parsed.type === "session" || parsed.id !== expectedId) return null;
+	return parsed;
+}
+
+function createColdEntryReader(getFilePath: () => string | undefined): ColdEntryReader {
+	let lastRead:
+		| WeakRef<{ id: string; filePath: string; offset: number; length: number; entry: SessionEntry }>
+		| undefined;
+	let cachedFd: number | null = null;
+	let cachedFdPath: string | null = null;
+	let closeTimer: ReturnType<typeof setTimeout> | null = null;
+
+	const closeFd = (): void => {
+		if (closeTimer !== null) {
+			clearTimeout(closeTimer);
+			closeTimer = null;
+		}
+		if (cachedFd !== null) {
+			const fdToClose = cachedFd;
+			cachedFd = null;
+			cachedFdPath = null;
+			try {
+				closeSync(fdToClose);
+			} catch {
+				// Ignore close errors on already-closed descriptors
+			}
+		}
+	};
+
+	const scheduleClose = (): void => {
+		if (closeTimer !== null) {
+			clearTimeout(closeTimer);
+		}
+		closeTimer = setTimeout(closeFd, COLD_FD_IDLE_CLOSE_MS);
+		closeTimer.unref?.();
+	};
+
+	return {
+		read(entryId: string, span: EntryByteSpan): SessionEntry | null {
+			const filePath = getFilePath();
+			if (!filePath) return null;
+			const cached = lastRead?.deref();
+			if (
+				cached &&
+				cached.id === entryId &&
+				cached.filePath === filePath &&
+				cached.offset === span.offset &&
+				cached.length === span.length
+			) {
+				return cached.entry;
+			}
+			if (cachedFd === null || cachedFdPath !== filePath) {
+				closeFd();
+				try {
+					cachedFd = openSync(filePath, "r");
+					cachedFdPath = filePath;
+				} catch {
+					return null;
+				}
+			}
+			let entry: SessionEntry | null;
+			try {
+				entry = readEntryFromFd(cachedFd, span, entryId);
+			} catch {
+				closeFd();
+				return null;
+			}
+			scheduleClose();
+			if (entry) {
+				lastRead = new WeakRef({ id: entryId, filePath, offset: span.offset, length: span.length, entry });
+			}
+			return entry;
+		},
+		clear(): void {
+			lastRead = undefined;
+			closeFd();
+		},
+	};
+}
+
+function dehydrateSessionEntry(
+	entry: SessionEntry,
+	span: EntryByteSpan,
+	reader: ColdEntryReader,
+): ColdEntryRestorer | null {
+	if (span.length < COLD_LINE_MIN_BYTES) return null;
+
+	const restorers: Array<(fresh: SessionEntry) => void> = [];
+	const installLazyField = (
+		target: Record<string, unknown>,
+		key: string,
+		extract: (fresh: SessionEntry) => unknown,
+	): void => {
+		const descriptor = Object.getOwnPropertyDescriptor(target, key);
+		if (!descriptor || !descriptor.configurable || typeof descriptor.get === "function") return;
+		const getter = (): unknown => {
+			const fresh = reader.read(entry.id, span);
+			return fresh ? extract(fresh) : undefined;
+		};
+		Object.defineProperty(target, key, {
+			enumerable: true,
+			configurable: true,
+			get: getter,
+			set(nextValue: unknown): void {
+				Object.defineProperty(target, key, {
+					value: nextValue,
+					writable: true,
+					enumerable: true,
+					configurable: true,
+				});
+			},
+		});
+		restorers.push((fresh) => {
+			const currentDesc = Object.getOwnPropertyDescriptor(target, key);
+			if (currentDesc?.get !== getter) return;
+			Object.defineProperty(target, key, {
+				value: extract(fresh),
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+		});
+	};
+
+	if (entry.type === "message") {
+		const message = entry.message as unknown as Record<string, unknown>;
+		const role = message.role;
+		if (Array.isArray(message.content)) {
+			for (let idx = 0; idx < message.content.length; idx++) {
+				const block = message.content[idx] as Record<string, unknown> | null | undefined;
+				if (!block || typeof block !== "object") continue;
+				const blockIndex = idx;
+				if (
+					block.type === "image" &&
+					typeof block.data === "string" &&
+					block.data.length > COLD_IMAGE_DATA_MIN_CHARS
+				) {
+					installLazyField(block, "data", (fresh) => {
+						if (fresh.type !== "message") return undefined;
+						const content = (fresh.message as unknown as { content?: unknown }).content;
+						if (!Array.isArray(content)) return undefined;
+						return (content[blockIndex] as Record<string, unknown> | undefined)?.data;
+					});
+				} else if (
+					role === "toolResult" &&
+					block.type === "text" &&
+					typeof block.text === "string" &&
+					block.text.length > COLD_TEXT_MIN_CHARS
+				) {
+					installLazyField(block, "text", (fresh) => {
+						if (fresh.type !== "message") return undefined;
+						const content = (fresh.message as unknown as { content?: unknown }).content;
+						if (!Array.isArray(content)) return undefined;
+						return (content[blockIndex] as Record<string, unknown> | undefined)?.text;
+					});
+				} else if (role === "assistant" && block.type === "thinking") {
+					if (typeof block.thinking === "string" && block.thinking.length > COLD_TEXT_MIN_CHARS) {
+						installLazyField(block, "thinking", (fresh) => {
+							if (fresh.type !== "message") return undefined;
+							const content = (fresh.message as unknown as { content?: unknown }).content;
+							if (!Array.isArray(content)) return undefined;
+							return (content[blockIndex] as Record<string, unknown> | undefined)?.thinking;
+						});
+					}
+					if (
+						typeof block.thinkingSignature === "string" &&
+						block.thinkingSignature.length > COLD_TEXT_MIN_CHARS
+					) {
+						installLazyField(block, "thinkingSignature", (fresh) => {
+							if (fresh.type !== "message") return undefined;
+							const content = (fresh.message as unknown as { content?: unknown }).content;
+							if (!Array.isArray(content)) return undefined;
+							return (content[blockIndex] as Record<string, unknown> | undefined)?.thinkingSignature;
+						});
+					}
+				} else if (
+					role === "assistant" &&
+					block.type === "toolCall" &&
+					block.arguments &&
+					typeof block.arguments === "object" &&
+					!Array.isArray(block.arguments)
+				) {
+					const args = block.arguments as Record<string, unknown>;
+					for (const argKey of Object.keys(args)) {
+						if (argKey === "path" || argKey === "file_path") continue;
+						const argVal = args[argKey];
+						if (typeof argVal === "string" && argVal.length > COLD_TEXT_MIN_CHARS) {
+							installLazyField(args, argKey, (fresh) => {
+								if (fresh.type !== "message") return undefined;
+								const content = (fresh.message as unknown as { content?: unknown }).content;
+								if (!Array.isArray(content)) return undefined;
+								const freshArgs = (content[blockIndex] as Record<string, unknown> | undefined)?.arguments;
+								if (!freshArgs || typeof freshArgs !== "object") return undefined;
+								return (freshArgs as Record<string, unknown>)[argKey];
+							});
+						}
+					}
+				}
+			}
+		}
+		if (
+			role === "toolResult" &&
+			"details" in message &&
+			message.details !== undefined &&
+			span.length >= COLD_LINE_MIN_BYTES_FOR_DETAILS &&
+			exceedsEstimatedBytes(message.details, COLD_DETAILS_MIN_BYTES)
+		) {
+			installLazyField(message, "details", (fresh) =>
+				fresh.type === "message" ? (fresh.message as unknown as Record<string, unknown>).details : undefined,
+			);
+		}
+		if (
+			role === "bashExecution" &&
+			typeof message.output === "string" &&
+			message.output.length > COLD_TEXT_MIN_CHARS
+		) {
+			installLazyField(message, "output", (fresh) =>
+				fresh.type === "message" ? (fresh.message as unknown as Record<string, unknown>).output : undefined,
+			);
+		}
+	} else if (entry.type === "custom_message") {
+		const customEntry = entry as unknown as Record<string, unknown>;
+		if (typeof entry.content === "string" && entry.content.length > COLD_TEXT_MIN_CHARS) {
+			installLazyField(customEntry, "content", (fresh) =>
+				fresh.type === "custom_message" ? fresh.content : undefined,
+			);
+		} else if (Array.isArray(entry.content)) {
+			for (let idx = 0; idx < entry.content.length; idx++) {
+				const block = entry.content[idx] as unknown as Record<string, unknown> | null | undefined;
+				if (!block || typeof block !== "object") continue;
+				const blockIndex = idx;
+				if (
+					block.type === "image" &&
+					typeof block.data === "string" &&
+					block.data.length > COLD_IMAGE_DATA_MIN_CHARS
+				) {
+					installLazyField(block, "data", (fresh) => {
+						if (fresh.type !== "custom_message" || !Array.isArray(fresh.content)) return undefined;
+						return (fresh.content[blockIndex] as unknown as Record<string, unknown> | undefined)?.data;
+					});
+				} else if (
+					block.type === "text" &&
+					typeof block.text === "string" &&
+					block.text.length > COLD_TEXT_MIN_CHARS
+				) {
+					installLazyField(block, "text", (fresh) => {
+						if (fresh.type !== "custom_message" || !Array.isArray(fresh.content)) return undefined;
+						return (fresh.content[blockIndex] as unknown as Record<string, unknown> | undefined)?.text;
+					});
+				}
+			}
+		}
+		if (
+			"details" in customEntry &&
+			entry.details !== undefined &&
+			span.length >= COLD_LINE_MIN_BYTES_FOR_DETAILS &&
+			exceedsEstimatedBytes(entry.details, COLD_DETAILS_MIN_BYTES)
+		) {
+			installLazyField(customEntry, "details", (fresh) =>
+				fresh.type === "custom_message" ? fresh.details : undefined,
+			);
+		}
+	} else if (entry.type === "custom") {
+		const customEntry = entry as unknown as Record<string, unknown>;
+		if (
+			"data" in customEntry &&
+			entry.data !== undefined &&
+			span.length >= COLD_LINE_MIN_BYTES_FOR_DETAILS &&
+			exceedsEstimatedBytes(entry.data, COLD_DETAILS_MIN_BYTES)
+		) {
+			installLazyField(customEntry, "data", (fresh) => (fresh.type === "custom" ? fresh.data : undefined));
+		}
+	}
+
+	if (restorers.length === 0) return null;
+	return {
+		span,
+		restore: (fresh) => {
+			for (const restoreField of restorers) {
+				restoreField(fresh);
+			}
+		},
+	};
+}
 
 class SessionHeaderScanLimitError extends Error {
 	constructor(filePath: string) {
@@ -626,52 +1856,261 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
-/** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader): LoadedSessionFile {
 	const resolvedFilePath = normalizePath(filePath);
-	if (!existsSync(resolvedFilePath)) return [];
+	const spans = new Map<string, EntryByteSpan>();
+	const restorers = new Map<string, ColdEntryRestorer>();
+	const coldFastIds = new Set<string>();
+	if (!existsSync(resolvedFilePath)) {
+		return { entries: [], spans, restorers, coldFastIds, fileBytes: 0 };
+	}
 
 	const entries: FileEntry[] = [];
-	let pending = "";
+	let fileByteOffset = 0;
+	let lineStartOffset = 0;
+	let lineChunks: Buffer[] = [];
+	let lineChunksBytes = 0;
+	let hasTrailingBytes = false;
+	let streamDehydrate = false;
+
+	// Zero-allocation spanning-line head/tail buffers used once streamDehydrate is active.
+	const spanHead = Buffer.allocUnsafe(SPAN_WINDOW_BYTES);
+	const spanTail = Buffer.allocUnsafe(SPAN_WINDOW_BYTES);
+	const spanOverlap = Buffer.allocUnsafe(NEEDLE_TOOL_DETAILS.length * 2);
+	let spanHeadLen = 0;
+	let spanTailLen = 0;
+	let spanningLineLen = 0;
+	let spanSawToolDetails = false;
+
+	const appendSpanFragment = (frag: Buffer): void => {
+		const flen = frag.length;
+		if (flen === 0) return;
+		if (!spanSawToolDetails) {
+			if (frag.indexOf(NEEDLE_TOOL_DETAILS) !== -1) {
+				spanSawToolDetails = true;
+			} else if (spanTailLen > 0) {
+				const tailCarry = Math.min(spanTailLen, NEEDLE_TOOL_DETAILS.length - 1);
+				const headCarry = Math.min(flen, NEEDLE_TOOL_DETAILS.length - 1);
+				spanTail.copy(spanOverlap, 0, spanTailLen - tailCarry, spanTailLen);
+				frag.copy(spanOverlap, tailCarry, 0, headCarry);
+				if (spanOverlap.subarray(0, tailCarry + headCarry).indexOf(NEEDLE_TOOL_DETAILS) !== -1) {
+					spanSawToolDetails = true;
+				}
+			}
+		}
+		if (spanHeadLen < SPAN_WINDOW_BYTES) {
+			const take = Math.min(flen, SPAN_WINDOW_BYTES - spanHeadLen);
+			frag.copy(spanHead, spanHeadLen, 0, take);
+			spanHeadLen += take;
+		}
+		if (flen >= SPAN_WINDOW_BYTES) {
+			frag.copy(spanTail, 0, flen - SPAN_WINDOW_BYTES, flen);
+			spanTailLen = SPAN_WINDOW_BYTES;
+		} else if (spanTailLen + flen <= SPAN_WINDOW_BYTES) {
+			frag.copy(spanTail, spanTailLen, 0, flen);
+			spanTailLen += flen;
+		} else {
+			const keep = SPAN_WINDOW_BYTES - flen;
+			spanTail.copy(spanTail, 0, spanTailLen - keep, spanTailLen);
+			frag.copy(spanTail, keep, 0, flen);
+			spanTailLen = SPAN_WINDOW_BYTES;
+		}
+		spanningLineLen += flen;
+	};
+
+	const resetSpanWindow = (): void => {
+		spanHeadLen = 0;
+		spanTailLen = 0;
+		spanningLineLen = 0;
+		spanSawToolDetails = false;
+	};
+
+	const recordParsedEntry = (entry: FileEntry, span: EntryByteSpan): void => {
+		if (entries.length === 0) {
+			streamDehydrate =
+				reader !== undefined &&
+				entry.type === "session" &&
+				entry.version === CURRENT_SESSION_VERSION &&
+				fileSize >= STREAM_DEHYDRATE_MIN_FILE_BYTES;
+		} else if (entry.type !== "session" && typeof entry.id === "string") {
+			spans.set(entry.id, span);
+			if (streamDehydrate && reader) {
+				if (dehydrateZeroClosureEntry(entry, span, reader)) {
+					coldFastIds.add(entry.id);
+				} else if (span.length >= COLD_LINE_MIN_BYTES) {
+					const restorer = dehydrateSessionEntry(entry, span, reader);
+					if (restorer) {
+						restorers.set(entry.id, restorer);
+					}
+				}
+			}
+		}
+		entries.push(entry);
+	};
+
+	const processLineBuffer = (lineBuf: Buffer, span: EntryByteSpan): void => {
+		if (lineBuf.length === 0) return;
+		if (streamDehydrate && reader && entries.length > 0 && lineBuf.length >= COLD_FAST_CUSTOM_MIN_BYTES) {
+			const trimmedEnd = lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+			const fastEntry = tryParseColdEntryFast(
+				lineBuf,
+				trimmedEnd,
+				lineBuf,
+				trimmedEnd,
+				trimmedEnd,
+				lineBuf,
+				trimmedEnd,
+				false,
+				span,
+				reader,
+			);
+			if (fastEntry) {
+				spans.set(fastEntry.id, span);
+				coldFastIds.add(fastEntry.id);
+				entries.push(fastEntry);
+				return;
+			}
+		}
+		const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
+		if (!entry) return;
+		recordParsedEntry(entry, span);
+	};
+
+	const processSpanningLine = (fd: number, span: EntryByteSpan): void => {
+		const len = spanningLineLen;
+		const headLen = spanHeadLen;
+		const tailLen = spanTailLen;
+		const sawDetails = spanSawToolDetails;
+		resetSpanWindow();
+		if (len === 0) return;
+
+		if (reader && entries.length > 0 && len >= COLD_FAST_CUSTOM_MIN_BYTES) {
+			const trimmedTailEnd = tailLen > 0 && spanTail[tailLen - 1] === 0x0d ? tailLen - 1 : tailLen;
+			const trimmedTotal = tailLen > 0 && spanTail[tailLen - 1] === 0x0d ? len - 1 : len;
+			const isCompleteInHead = len <= SPAN_WINDOW_BYTES;
+			const fastEntry = tryParseColdEntryFast(
+				spanHead,
+				isCompleteInHead ? trimmedTotal : headLen,
+				isCompleteInHead ? spanHead : spanTail,
+				isCompleteInHead ? trimmedTotal : trimmedTailEnd,
+				trimmedTotal,
+				isCompleteInHead ? spanHead : null,
+				isCompleteInHead ? trimmedTotal : 0,
+				sawDetails,
+				span,
+				reader,
+			);
+			if (fastEntry) {
+				spans.set(fastEntry.id, span);
+				coldFastIds.add(fastEntry.id);
+				entries.push(fastEntry);
+				return;
+			}
+		}
+
+		// Rare fallback for spanning lines that need full JSON.parse (e.g. compaction or custom_message with details).
+		const fullBuf = Buffer.allocUnsafe(span.length);
+		let totalRead = 0;
+		while (totalRead < span.length) {
+			const br = readSync(fd, fullBuf, totalRead, span.length - totalRead, span.offset + totalRead);
+			if (br === 0) break;
+			totalRead += br;
+		}
+		if (totalRead === span.length) {
+			processLineBuffer(fullBuf, span);
+		}
+	};
+
+	let fileSize = 0;
 	const fd = openSync(resolvedFilePath, "r");
 	try {
-		const decoder = new StringDecoder("utf8");
+		fileSize = fstatSync(fd).size;
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
 
 		while (true) {
-			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+			const bytesRead = readSync(fd, buffer, 0, buffer.length, fileByteOffset);
 			if (bytesRead === 0) break;
 
-			const text = decoder.write(buffer.subarray(0, bytesRead));
-			// Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
-			let lineStart = 0;
-			let newlineIndex = text.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending + text.slice(lineStart, newlineIndex));
-				if (entry) entries.push(entry);
-				pending = "";
-				lineStart = newlineIndex + 1;
-				newlineIndex = text.indexOf("\n", lineStart);
+			const chunk = buffer.subarray(0, bytesRead);
+			let pos = 0;
+			while (pos < bytesRead) {
+				const nl = chunk.indexOf(0x0a, pos);
+				if (nl === -1) {
+					const tailFrag = chunk.subarray(pos, bytesRead);
+					if (streamDehydrate && lineChunksBytes === 0) {
+						appendSpanFragment(tailFrag);
+					} else {
+						lineChunks.push(Buffer.from(tailFrag));
+						lineChunksBytes += tailFrag.length;
+					}
+					break;
+				}
+
+				if (spanningLineLen > 0) {
+					appendSpanFragment(chunk.subarray(pos, nl));
+					const span: EntryByteSpan = { offset: lineStartOffset, length: spanningLineLen };
+					lineStartOffset = fileByteOffset + nl + 1;
+					pos = nl + 1;
+					processSpanningLine(fd, span);
+				} else if (lineChunksBytes > 0) {
+					const lineLength = lineChunksBytes + (nl - pos);
+					const combined = Buffer.concat([...lineChunks, chunk.subarray(pos, nl)], lineLength);
+					lineChunks = [];
+					lineChunksBytes = 0;
+					const span: EntryByteSpan = { offset: lineStartOffset, length: lineLength };
+					lineStartOffset = fileByteOffset + nl + 1;
+					pos = nl + 1;
+					processLineBuffer(combined, span);
+				} else {
+					const lineLength = nl - pos;
+					const span: EntryByteSpan = { offset: lineStartOffset, length: lineLength };
+					lineStartOffset = fileByteOffset + nl + 1;
+					const lineBuf = chunk.subarray(pos, nl);
+					pos = nl + 1;
+					processLineBuffer(lineBuf, span);
+				}
 			}
-			pending += text.slice(lineStart);
+			fileByteOffset += bytesRead;
 		}
 
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		if (spanningLineLen > 0) {
+			hasTrailingBytes = true;
+			processSpanningLine(fd, { offset: lineStartOffset, length: spanningLineLen });
+		} else if (lineChunksBytes > 0) {
+			hasTrailingBytes = true;
+			const finalBuf = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, lineChunksBytes);
+			processLineBuffer(finalBuf, { offset: lineStartOffset, length: lineChunksBytes });
+		}
 	} finally {
 		closeSync(fd);
 	}
 
 	// Validate session header before repairing the file.
-	if (entries.length === 0) return entries;
+	if (entries.length === 0) {
+		return { entries, spans, restorers, coldFastIds, fileBytes: fileByteOffset };
+	}
 	const header = entries[0];
 	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
-		return [];
+		return {
+			entries: [],
+			spans: new Map(),
+			restorers: new Map(),
+			coldFastIds: new Set(),
+			fileBytes: fileByteOffset,
+		};
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
-	return entries;
+	let persistedFileBytes = fileByteOffset;
+	if (hasTrailingBytes) {
+		appendFileSync(resolvedFilePath, "\n");
+		persistedFileBytes += 1;
+	}
+	return { entries, spans, restorers, coldFastIds, fileBytes: persistedFileBytes };
+}
+
+/** Exported for testing */
+export function loadEntriesFromFile(filePath: string): FileEntry[] {
+	return loadEntriesFromFileWithSpans(filePath).entries;
 }
 
 /**
@@ -801,6 +2240,43 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
+const SKIP_INFO_PREFIXES: readonly Buffer[] = [
+	Buffer.from('{"type":"custom",'),
+	Buffer.from('{"type":"custom_message",'),
+	Buffer.from('{"type":"compaction",'),
+	Buffer.from('{"type":"branch_summary",'),
+	Buffer.from('{"type":"label",'),
+	Buffer.from('{"type":"model_change",'),
+	Buffer.from('{"type":"thinking_level_change",'),
+	Buffer.from('{"type":"context_edit",'),
+	Buffer.from('{"type":"usage",'),
+	Buffer.from('{"type":"session",'),
+];
+const SESSION_INFO_READ_HWM = 512 * 1024;
+
+function isSkippableInfoLineHead(buf: Buffer, end: number): boolean {
+	if (end < 16 || buf[0] !== 0x7b) return false;
+	for (let i = 0; i < SKIP_INFO_PREFIXES.length; i++) {
+		if (bufferStartsWith(buf, end, SKIP_INFO_PREFIXES[i]!)) return true;
+	}
+	return false;
+}
+
+function isToolResultLineHead(buf: Buffer, end: number): boolean {
+	if (end < 64 || !bufferStartsWith(buf, end, PREFIX_MSG)) return false;
+	return buf.subarray(PREFIX_MSG.length, Math.min(end, 256)).indexOf(NEEDLE_MSG_TOOL_ROLE) !== -1;
+}
+
+function endsWithDoubleBrace(buf: Buffer, end: number): boolean {
+	const trimmed = end > 0 && buf[end - 1] === 0x0d ? end - 1 : end;
+	return trimmed >= 2 && buf[trimmed - 1] === 0x7d && buf[trimmed - 2] === 0x7d;
+}
+
+function isToolResultLineComplete(lineBuf: Buffer, len: number): boolean {
+	if (!endsWithDoubleBrace(lineBuf, len)) return false;
+	return lineBuf.subarray(0, len).lastIndexOf(NEEDLE_IS_ERROR) !== -1;
+}
+
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
@@ -815,59 +2291,218 @@ async function buildSessionInfo(
 		let name: string | undefined;
 		let lastActivityTime: number | undefined;
 
-		// No signal for the stream: leaving the loop early stops readline from listening for the stream's
-		// errors, so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
+		const processParsedEntry = (entry: FileEntry): boolean => {
+			if (!header) {
+				if (entry.type !== "session") return false;
+				header = entry;
+				return true;
+			}
+
+			// Extract session name (use latest, including explicit clears)
+			if (entry.type === "session_info") {
+				name = entry.name?.trim() || undefined;
+			}
+
+			if (entry.type !== "message") return true;
+			messageCount++;
+
+			const activityTime = getMessageActivityTime(entry);
+			if (typeof activityTime === "number") {
+				lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
+			}
+
+			const message = entry.message;
+			if (!isMessageWithContent(message)) return true;
+			if (message.role !== "user" && message.role !== "assistant") return true;
+
+			const textContent = extractTextContent(message);
+			if (!textContent) return true;
+
+			allMessages.push(textContent);
+			if (!firstMessage && message.role === "user") {
+				firstMessage = textContent;
+			}
+			return true;
+		};
+
+		const processLineBuf = (lineBuf: Buffer): boolean => {
+			const len = lineBuf.length;
+			if (len === 0) return true;
+			if (header !== null) {
+				if (isSkippableInfoLineHead(lineBuf, len)) {
+					return true;
+				}
+				if (isToolResultLineHead(lineBuf, len) && isToolResultLineComplete(lineBuf, len)) {
+					messageCount++;
+					return true;
+				}
+			}
+			const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
+			if (!entry) return true;
+			return processParsedEntry(entry);
+		};
+
+		// No signal for the stream: leaving the loop early stops listening for stream errors,
+		// so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
 		// checks the signal instead, and the stream is destroyed when reading stops, closing its file.
-		const stream = createReadStream(filePath, { encoding: "utf8" });
+		const stream = createReadStream(filePath, { highWaterMark: SESSION_INFO_READ_HWM });
+		let invalidFirstEntry = false;
 		try {
-			const rl = createInterface({ input: stream, crlfDelay: Infinity });
-			for await (const line of rl) {
+			// Streaming line state: fast-skip or tail-check giant spanning non-conversation lines without buffering MBs.
+			let spanMode: "none" | "buffer" | "skip" | "toolResult" = "none";
+			let lineChunks: Buffer[] = [];
+			let lineChunksBytes = 0;
+			const toolTail = Buffer.allocUnsafe(32);
+			const toolOverlap = Buffer.allocUnsafe(NEEDLE_IS_ERROR.length * 2);
+			let toolTailLen = 0;
+			let toolSawIsError = false;
+
+			const appendToolFrag = (frag: Buffer): void => {
+				const flen = frag.length;
+				if (flen === 0) return;
+				if (!toolSawIsError) {
+					if (frag.indexOf(NEEDLE_IS_ERROR) !== -1) {
+						toolSawIsError = true;
+					} else if (toolTailLen > 0) {
+						const tailCarry = Math.min(toolTailLen, NEEDLE_IS_ERROR.length - 1);
+						const headCarry = Math.min(flen, NEEDLE_IS_ERROR.length - 1);
+						toolTail.copy(toolOverlap, 0, toolTailLen - tailCarry, toolTailLen);
+						frag.copy(toolOverlap, tailCarry, 0, headCarry);
+						if (toolOverlap.subarray(0, tailCarry + headCarry).indexOf(NEEDLE_IS_ERROR) !== -1) {
+							toolSawIsError = true;
+						}
+					}
+				}
+				if (flen >= 32) {
+					frag.copy(toolTail, 0, flen - 32, flen);
+					toolTailLen = 32;
+				} else if (toolTailLen + flen <= 32) {
+					frag.copy(toolTail, toolTailLen, 0, flen);
+					toolTailLen += flen;
+				} else {
+					const keep = 32 - flen;
+					toolTail.copy(toolTail, 0, toolTailLen - keep, toolTailLen);
+					frag.copy(toolTail, keep, 0, flen);
+					toolTailLen = 32;
+				}
+			};
+
+			for await (const rawChunk of stream) {
 				signal?.throwIfAborted();
-				const entry = parseSessionEntryLine(line);
-				if (!entry) continue;
+				const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+				let pos = 0;
+				const len = chunk.length;
+				while (pos < len) {
+					const nl = chunk.indexOf(0x0a, pos);
+					if (nl === -1) {
+						const frag = chunk.subarray(pos, len);
+						if (spanMode === "skip") {
+							break;
+						}
+						if (spanMode === "toolResult") {
+							appendToolFrag(frag);
+							break;
+						}
+						if (spanMode === "none" && header !== null && frag.length >= 256) {
+							if (isSkippableInfoLineHead(frag, frag.length)) {
+								spanMode = "skip";
+								break;
+							}
+							if (isToolResultLineHead(frag, frag.length)) {
+								spanMode = "toolResult";
+								toolTailLen = 0;
+								toolSawIsError = false;
+								appendToolFrag(frag);
+								break;
+							}
+						}
+						spanMode = "buffer";
+						lineChunks.push(Buffer.from(frag));
+						lineChunksBytes += frag.length;
+						// Once buffered head reaches 256 bytes, drop buffer if skippable or toolResult.
+						if (header !== null && lineChunksBytes >= 256 && lineChunks.length > 1) {
+							const headProbe = Buffer.concat(lineChunks, lineChunksBytes);
+							if (isSkippableInfoLineHead(headProbe, headProbe.length)) {
+								lineChunks = [];
+								lineChunksBytes = 0;
+								spanMode = "skip";
+							} else if (isToolResultLineHead(headProbe, headProbe.length)) {
+								toolTailLen = 0;
+								toolSawIsError = false;
+								appendToolFrag(headProbe);
+								lineChunks = [];
+								lineChunksBytes = 0;
+								spanMode = "toolResult";
+							}
+						}
+						break;
+					}
 
-				if (!header) {
-					if (entry.type !== "session") return null;
-					header = entry;
-					continue;
+					if (spanMode === "skip") {
+						spanMode = "none";
+						pos = nl + 1;
+						continue;
+					}
+					if (spanMode === "toolResult") {
+						appendToolFrag(chunk.subarray(pos, nl));
+						if (toolSawIsError && endsWithDoubleBrace(toolTail, toolTailLen)) {
+							messageCount++;
+						}
+						spanMode = "none";
+						toolTailLen = 0;
+						toolSawIsError = false;
+						pos = nl + 1;
+						continue;
+					}
+					if (spanMode === "buffer") {
+						const frag = chunk.subarray(pos, nl);
+						const combined = Buffer.concat([...lineChunks, frag], lineChunksBytes + frag.length);
+						lineChunks = [];
+						lineChunksBytes = 0;
+						spanMode = "none";
+						pos = nl + 1;
+						if (!processLineBuf(combined)) {
+							invalidFirstEntry = true;
+							break;
+						}
+						continue;
+					}
+					const lineBuf = chunk.subarray(pos, nl);
+					pos = nl + 1;
+					if (!processLineBuf(lineBuf)) {
+						invalidFirstEntry = true;
+						break;
+					}
 				}
+				if (invalidFirstEntry) break;
+			}
 
-				// Extract session name (use latest, including explicit clears)
-				if (entry.type === "session_info") {
-					name = entry.name?.trim() || undefined;
-				}
-
-				if (entry.type !== "message") continue;
-				messageCount++;
-
-				const activityTime = getMessageActivityTime(entry);
-				if (typeof activityTime === "number") {
-					lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
-				}
-
-				const message = entry.message;
-				if (!isMessageWithContent(message)) continue;
-				if (message.role !== "user" && message.role !== "assistant") continue;
-
-				const textContent = extractTextContent(message);
-				if (!textContent) continue;
-
-				allMessages.push(textContent);
-				if (!firstMessage && message.role === "user") {
-					firstMessage = textContent;
+			if (!invalidFirstEntry) {
+				if (spanMode === "toolResult") {
+					if (toolSawIsError && endsWithDoubleBrace(toolTail, toolTailLen)) {
+						messageCount++;
+					}
+				} else if (spanMode === "buffer" && lineChunksBytes > 0) {
+					const finalBuf = lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks, lineChunksBytes);
+					if (!processLineBuf(finalBuf)) {
+						invalidFirstEntry = true;
+					}
 				}
 			}
 		} finally {
 			stream.destroy();
 		}
-		// An abort while readline waited for the end of the file, after the last line.
+		if (invalidFirstEntry) return null;
+		// An abort while reading the tail of the file.
 		signal?.throwIfAborted();
 
-		if (!header) return null;
+		const resolvedHeader = header as SessionHeader | null;
+		if (!resolvedHeader) return null;
 
-		const cwd = typeof header.cwd === "string" ? header.cwd : "";
-		const parentSessionPath = header.parentSession;
-		const headerTime = typeof header.timestamp === "string" ? new Date(header.timestamp).getTime() : NaN;
+		const cwd = typeof resolvedHeader.cwd === "string" ? resolvedHeader.cwd : "";
+		const parentSessionPath = resolvedHeader.parentSession;
+		const headerTime =
+			typeof resolvedHeader.timestamp === "string" ? new Date(resolvedHeader.timestamp).getTime() : NaN;
 		const modified =
 			typeof lastActivityTime === "number" && lastActivityTime > 0
 				? new Date(lastActivityTime)
@@ -877,11 +2512,11 @@ async function buildSessionInfo(
 
 		return {
 			path: filePath,
-			id: header.id,
+			id: resolvedHeader.id,
 			cwd,
 			name,
 			parentSessionPath,
-			created: new Date(header.timestamp),
+			created: new Date(resolvedHeader.timestamp),
 			modified,
 			messageCount,
 			firstMessage: firstMessage || "(no messages)",
@@ -1009,6 +2644,19 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	private entriesEpoch = 0;
+	private hasOnlyLeadingHeader = true;
+	private cachedLeafSettings?: {
+		leafId: string;
+		entriesEpoch: number;
+		thinkingLevel: string;
+		model: { provider: string; modelId: string } | null;
+	};
+	private entryByteSpans: Map<string, EntryByteSpan> = new Map();
+	private coldEntryRestorers: Map<string, ColdEntryRestorer> = new Map();
+	private coldFastIds: Set<string> = new Set();
+	private persistedFileBytes = 0;
+	private readonly coldEntryReader: ColdEntryReader = createColdEntryReader(() => this.sessionFile);
 
 	/**
 	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
@@ -1048,8 +2696,22 @@ export class SessionManager {
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this.sessionFile = resolvePath(sessionFile);
+		this.entryByteSpans.clear();
+		this.coldEntryRestorers.clear();
+		this.coldFastIds.clear();
+		this.persistedFileBytes = 0;
+		this.coldEntryReader.clear();
 		if (existsSync(this.sessionFile)) {
-			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
+			const loaded = preloadedFileEntries
+				? {
+						entries: preloadedFileEntries,
+						spans: new Map<string, EntryByteSpan>(),
+						restorers: new Map<string, ColdEntryRestorer>(),
+						coldFastIds: new Set<string>(),
+						fileBytes: statSync(this.sessionFile).size,
+					}
+				: loadEntriesFromFileWithSpans(this.sessionFile, this.coldEntryReader);
+			const entries = loaded.entries;
 
 			// If file was empty, initialize it with a valid session header. If it was
 			// non-empty but did not parse as a pi session, fail without modifying it.
@@ -1065,8 +2727,14 @@ export class SessionManager {
 				return;
 			}
 
+			this.entryByteSpans = loaded.spans;
+			this.coldEntryRestorers = loaded.restorers;
+			this.coldFastIds = loaded.coldFastIds;
+			this.persistedFileBytes = loaded.fileBytes;
 			this._loadEntries(entries);
 			this.flushed = true;
+			this._rehydrateActiveBranch();
+			this._dehydrateInactiveEntries();
 		} else {
 			const explicitPath = this.sessionFile;
 			this.newSession();
@@ -1094,6 +2762,14 @@ export class SessionManager {
 		this.labelTimestampsById.clear();
 		this.leafId = null;
 		this.flushed = false;
+		this.entriesEpoch++;
+		this.hasOnlyLeadingHeader = true;
+		this.cachedLeafSettings = undefined;
+		this.entryByteSpans.clear();
+		this.coldEntryRestorers.clear();
+		this.coldFastIds.clear();
+		this.persistedFileBytes = 0;
+		this.coldEntryReader.clear();
 
 		if (this.persist) {
 			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -1108,6 +2784,7 @@ export class SessionManager {
 		if (header) {
 			this.fileEntries = entries;
 			this.sessionId = header.id;
+			this.entriesEpoch++;
 
 			if (migrateToCurrentVersion(this.fileEntries)) {
 				this._rewriteFile();
@@ -1125,8 +2802,13 @@ export class SessionManager {
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
-		for (const entry of this.fileEntries) {
-			if (entry.type === "session") continue;
+		let leadingHeaderOnly = this.fileEntries.length > 0 && this.fileEntries[0].type === "session";
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
+			if (entry.type === "session") {
+				if (i > 0) leadingHeaderOnly = false;
+				continue;
+			}
 			this.byId.set(entry.id, entry);
 			this.leafId = entry.id;
 			if (entry.type === "label") {
@@ -1139,18 +2821,108 @@ export class SessionManager {
 				}
 			}
 		}
+		this.hasOnlyLeadingHeader = leadingHeaderOnly;
+		this.cachedLeafSettings = undefined;
+	}
+
+	private _rehydrateEntry(entryId: string): void {
+		if (this.coldFastIds.has(entryId)) {
+			const entry = this.byId.get(entryId);
+			const span = this.entryByteSpans.get(entryId);
+			if (entry && span) {
+				const fresh = this.coldEntryReader.read(entryId, span);
+				if (fresh) {
+					rehydrateColdFastEntry(entry, fresh);
+				}
+			}
+			this.coldFastIds.delete(entryId);
+		}
+		const restorer = this.coldEntryRestorers.get(entryId);
+		if (!restorer) return;
+		const fresh = this.coldEntryReader.read(entryId, restorer.span);
+		if (fresh) {
+			restorer.restore(fresh);
+		}
+		this.coldEntryRestorers.delete(entryId);
+	}
+
+	private _rehydrateEntries(entries: readonly SessionEntry[]): void {
+		if (this.coldFastIds.size === 0 && this.coldEntryRestorers.size === 0) return;
+		for (const entry of entries) {
+			if (this.coldFastIds.has(entry.id) || this.coldEntryRestorers.has(entry.id)) {
+				this._rehydrateEntry(entry.id);
+			}
+		}
+	}
+
+	private _rehydrateAllEntries(): void {
+		if (this.coldFastIds.size > 0) {
+			for (const entryId of Array.from(this.coldFastIds)) {
+				this._rehydrateEntry(entryId);
+			}
+		}
+		if (this.coldEntryRestorers.size > 0) {
+			for (const entryId of Array.from(this.coldEntryRestorers.keys())) {
+				this._rehydrateEntry(entryId);
+			}
+		}
+	}
+
+	private _rehydrateActiveBranch(): void {
+		if ((this.coldFastIds.size === 0 && this.coldEntryRestorers.size === 0) || this.leafId === null) return;
+		this._rehydrateEntries(this.buildContextEntries());
+	}
+
+	private _dehydrateInactiveEntries(): void {
+		if (!this.persist || !this.flushed || !this.sessionFile || this.leafId === null) return;
+		const activeEntries = this.buildContextEntries();
+		if (activeEntries.length >= this.byId.size) return;
+		const activeIds = new Set<string>();
+		for (const entry of activeEntries) {
+			activeIds.add(entry.id);
+		}
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session") continue;
+			if (activeIds.has(entry.id)) continue;
+			if (this.coldFastIds.has(entry.id) || this.coldEntryRestorers.has(entry.id)) continue;
+			const span = this.entryByteSpans.get(entry.id);
+			if (!span) continue;
+			if (dehydrateZeroClosureEntry(entry, span, this.coldEntryReader)) {
+				this.coldFastIds.add(entry.id);
+				continue;
+			}
+			if (span.length < COLD_LINE_MIN_BYTES) continue;
+			const restorer = dehydrateSessionEntry(entry, span, this.coldEntryReader);
+			if (restorer) {
+				this.coldEntryRestorers.set(entry.id, restorer);
+			}
+		}
 	}
 
 	private _rewriteFile(): void {
 		if (!this.persist || !this.sessionFile) return;
+		// Rehydrate all cold entries before truncating the backing session file.
+		this._rehydrateAllEntries();
+		this.coldEntryReader.clear();
+		this.entryByteSpans.clear();
 		mkdirSync(dirname(this.sessionFile), { recursive: true });
+		let offset = 0;
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+				const buf = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
+				writeFileSync(fd, buf);
+				if (entry.type !== "session") {
+					this.entryByteSpans.set(entry.id, { offset, length: buf.length - 1 });
+				}
+				offset += buf.length;
 			}
 		} finally {
 			closeSync(fd);
+		}
+		this.persistedFileBytes = offset;
+		if (this.flushed) {
+			this._dehydrateInactiveEntries();
 		}
 	}
 
@@ -1203,17 +2975,29 @@ export class SessionManager {
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
 			mkdirSync(dirname(this.sessionFile), { recursive: true });
+			this.entryByteSpans.clear();
+			let offset = 0;
 			const fd = openSync(this.sessionFile, "wx");
 			try {
 				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
+					const buf = Buffer.from(`${JSON.stringify(e)}\n`, "utf8");
+					writeFileSync(fd, buf);
+					if (e.type !== "session") {
+						this.entryByteSpans.set(e.id, { offset, length: buf.length - 1 });
+					}
+					offset += buf.length;
 				}
 			} finally {
 				closeSync(fd);
 			}
+			this.persistedFileBytes = offset;
 			this.flushed = true;
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			const buf = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
+			const offset = this.persistedFileBytes;
+			appendFileSync(this.sessionFile, buf);
+			this.entryByteSpans.set(entry.id, { offset, length: buf.length - 1 });
+			this.persistedFileBytes = offset + buf.length;
 		}
 	}
 
@@ -1231,6 +3015,26 @@ export class SessionManager {
 			this.byId.delete(entry.id);
 			this.leafId = previousLeafId;
 			throw error;
+		}
+		if (
+			this.cachedLeafSettings &&
+			this.cachedLeafSettings.entriesEpoch === this.entriesEpoch &&
+			this.cachedLeafSettings.leafId === previousLeafId
+		) {
+			let { thinkingLevel, model } = this.cachedLeafSettings;
+			if (entry.type === "thinking_level_change") {
+				thinkingLevel = entry.thinkingLevel;
+			} else if (entry.type === "model_change") {
+				model = { provider: entry.provider, modelId: entry.modelId };
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				model = { provider: entry.message.provider, modelId: entry.message.model };
+			}
+			this.cachedLeafSettings = {
+				leafId: entry.id,
+				entriesEpoch: this.entriesEpoch,
+				thinkingLevel,
+				model,
+			};
 		}
 	}
 
@@ -1322,6 +3126,7 @@ export class SessionManager {
 			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 		};
 		this._appendEntry(entry);
+		this._dehydrateInactiveEntries();
 		return entry.id;
 	}
 
@@ -1518,19 +3323,151 @@ export class SessionManager {
 	}
 
 	/**
+	 * Walk backwards from the active leaf to collect only the compaction-aware context window
+	 * (and optionally resolve thinkingLevel/model settings using cached leaf prefix settings),
+	 * avoiding O(total_entries) root walks on long compacted sessions.
+	 */
+	private _walkActiveWindow(needSettings: boolean): {
+		contextEntries: SessionEntry[];
+		thinkingLevel: string;
+		model: { provider: string; modelId: string } | null;
+	} {
+		const startId = this.leafId;
+		if (startId === null) {
+			return { contextEntries: [], thinkingLevel: "off", model: null };
+		}
+		const cached =
+			needSettings && this.cachedLeafSettings?.entriesEpoch === this.entriesEpoch
+				? this.cachedLeafSettings
+				: undefined;
+		let latestCompaction: CompactionEntry | null = null;
+		let foundFirstKept = false;
+		const afterCompaction: SessionEntry[] = [];
+		const keptBeforeCompaction: SessionEntry[] = [];
+		let thinkingLevel: string | undefined;
+		let model: { provider: string; modelId: string } | null | undefined;
+		let settingsResolved = !needSettings;
+
+		let current = this.byId.get(startId);
+		while (current) {
+			if (!settingsResolved) {
+				if (cached && current.id === cached.leafId) {
+					if (thinkingLevel === undefined) thinkingLevel = cached.thinkingLevel;
+					if (model === undefined) model = cached.model;
+					settingsResolved = true;
+				} else {
+					if (thinkingLevel === undefined && current.type === "thinking_level_change") {
+						thinkingLevel = current.thinkingLevel;
+					}
+					if (model === undefined) {
+						if (current.type === "model_change") {
+							model = { provider: current.provider, modelId: current.modelId };
+						} else if (current.type === "message" && current.message.role === "assistant") {
+							model = { provider: current.message.provider, modelId: current.message.model };
+						}
+					}
+					if (thinkingLevel !== undefined && model !== undefined) {
+						settingsResolved = true;
+					}
+				}
+			}
+
+			if (!latestCompaction) {
+				if (current.type === "compaction") {
+					latestCompaction = current;
+					if (latestCompaction.firstKeptEntryId === latestCompaction.id) {
+						foundFirstKept = true;
+					}
+				} else {
+					afterCompaction.push(current);
+				}
+			} else if (!foundFirstKept) {
+				if (!(current.type === "message" && current.message.role === "system")) {
+					keptBeforeCompaction.push(current);
+				}
+				if (current.id === latestCompaction.firstKeptEntryId) {
+					foundFirstKept = true;
+				}
+			}
+
+			if (latestCompaction && foundFirstKept && settingsResolved) {
+				break;
+			}
+			current = current.parentId ? this.byId.get(current.parentId) : undefined;
+		}
+
+		const resolvedThinking = thinkingLevel ?? "off";
+		const resolvedModel = model ?? null;
+		if (needSettings) {
+			this.cachedLeafSettings = {
+				leafId: startId,
+				entriesEpoch: this.entriesEpoch,
+				thinkingLevel: resolvedThinking,
+				model: resolvedModel,
+			};
+		}
+
+		let contextEntries: SessionEntry[];
+		if (!latestCompaction) {
+			afterCompaction.reverse();
+			contextEntries = afterCompaction;
+		} else {
+			contextEntries = [latestCompaction];
+			if (foundFirstKept) {
+				for (let i = keptBeforeCompaction.length - 1; i >= 0; i--) {
+					contextEntries.push(keptBeforeCompaction[i]);
+				}
+			}
+			for (let i = afterCompaction.length - 1; i >= 0; i--) {
+				contextEntries.push(afterCompaction[i]);
+			}
+		}
+
+		return { contextEntries, thinkingLevel: resolvedThinking, model: resolvedModel };
+	}
+
+	/**
 	 * Build the active, compaction-aware entry list for context/rendering.
-	 * Uses tree traversal from current leaf.
+	 * Uses tree traversal from current leaf, stopping at the active compaction boundary.
 	 */
 	buildContextEntries(): SessionEntry[] {
-		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
+		if (this.leafId === null) return [];
+		return this._walkActiveWindow(false).contextEntries;
 	}
 
 	/**
 	 * Build the session context (what gets sent to the LLM).
-	 * Uses tree traversal from current leaf.
+	 * Uses bounded reverse traversal from current leaf.
 	 */
 	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		if (this.leafId === null) {
+			return { entries: [], messages: [], thinkingLevel: "off", model: null };
+		}
+		const { contextEntries, thinkingLevel, model } = this._walkActiveWindow(true);
+		const edits = new Map<string, ContextEditEntry>();
+		for (let i = 0; i < contextEntries.length; i++) {
+			const entry = contextEntries[i];
+			if (entry.type === "context_edit") edits.set(entry.targetId, entry);
+		}
+		const projectedEntries = new Array<ProjectedSessionEntry>(contextEntries.length);
+		const messages: AgentMessage[] = [];
+		for (let index = 0; index < contextEntries.length; index++) {
+			const sourceEntry = contextEntries[index];
+			const entryMessages =
+				sourceEntry.type === "compaction" && index > 0
+					? []
+					: projectContextEntry(sourceEntry, edits.get(sourceEntry.id));
+			projectedEntries[index] = { sourceEntry, messages: entryMessages };
+			for (let m = 0; m < entryMessages.length; m++) {
+				messages.push(entryMessages[m]);
+			}
+		}
+		return {
+			entries: projectedEntries,
+			messages,
+			thinkingLevel,
+			model,
+		};
 	}
 
 	buildSessionContext(): SessionContext {
@@ -1552,6 +3489,54 @@ export class SessionManager {
 	}
 
 	/**
+	 * Monotonic counter incremented whenever the underlying entry list is replaced
+	 * (new session, load, or branch extraction). Append-only operations keep the same epoch.
+	 */
+	getEntriesEpoch(): number {
+		return this.entriesEpoch;
+	}
+
+	/** Number of inactive/pre-compaction entries with dehydrated cold payloads on disk. */
+	getColdEntryCount(): number {
+		return this.coldFastIds.size + this.coldEntryRestorers.size;
+	}
+
+	/**
+	 * Visit session entries starting at `startIndex` (0-based among non-header entries)
+	 * without allocating a shallow copy array like `getEntries()`.
+	 */
+	forEachEntry(callback: (entry: SessionEntry) => void, startIndex = 0): void {
+		if (this.hasOnlyLeadingHeader) {
+			const start = Math.max(0, startIndex) + 1;
+			for (let i = start; i < this.fileEntries.length; i++) {
+				callback(this.fileEntries[i] as SessionEntry);
+			}
+			return;
+		}
+		let seen = 0;
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
+			if (entry.type === "session") continue;
+			if (seen >= startIndex) {
+				callback(entry);
+			}
+			seen++;
+		}
+	}
+
+	/**
+	 * Visit session entries in reverse order (newest first) without copying `fileEntries`.
+	 * Stops early when `callback` returns `true`.
+	 */
+	forEachEntryReverse(callback: (entry: SessionEntry) => boolean | undefined): void {
+		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
+			const entry = this.fileEntries[i];
+			if (entry.type === "session") continue;
+			if (callback(entry) === true) return;
+		}
+	}
+
+	/**
 	 * Get all session entries (excludes header). Returns a shallow copy.
 	 * The session is append-only: use appendXXX() to add entries, branch() to
 	 * change the leaf pointer. Entries cannot be modified or deleted.
@@ -1566,19 +3551,23 @@ export class SessionManager {
 	 * Orphaned entries (broken parent chain) are also returned as roots.
 	 */
 	getTree(): SessionTreeNode[] {
-		const entries = this.getEntries();
 		const nodeMap = new Map<string, SessionTreeNode>();
 		const roots: SessionTreeNode[] = [];
+		const multiChildNodes: SessionTreeNode[] = [];
 
-		// Create nodes with resolved labels
-		for (const entry of entries) {
+		// Create nodes with resolved labels without copying fileEntries via getEntries().
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
+			if (entry.type === "session") continue;
 			const label = this.labelsById.get(entry.id);
 			const labelTimestamp = this.labelTimestampsById.get(entry.id);
 			nodeMap.set(entry.id, { entry, children: [], label, labelTimestamp });
 		}
 
-		// Build tree
-		for (const entry of entries) {
+		// Build tree and record only branching parents that actually need child sorting.
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
+			if (entry.type === "session") continue;
 			const node = nodeMap.get(entry.id)!;
 			if (entry.parentId === null || entry.parentId === entry.id) {
 				roots.push(node);
@@ -1586,6 +3575,9 @@ export class SessionManager {
 				const parent = nodeMap.get(entry.parentId);
 				if (parent) {
 					parent.children.push(node);
+					if (parent.children.length === 2) {
+						multiChildNodes.push(parent);
+					}
 				} else {
 					// Orphan - treat as root
 					roots.push(node);
@@ -1593,13 +3585,11 @@ export class SessionManager {
 			}
 		}
 
-		// Sort children by timestamp (oldest first, newest at bottom)
-		// Use iterative approach to avoid stack overflow on deep trees
-		const stack: SessionTreeNode[] = [...roots];
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
-			stack.push(...node.children);
+		// Sort children by timestamp (oldest first, newest at bottom) only for branching nodes.
+		for (let i = 0; i < multiChildNodes.length; i++) {
+			multiChildNodes[i].children.sort(
+				(a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime(),
+			);
 		}
 
 		return roots;
@@ -1620,6 +3610,8 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this._rehydrateActiveBranch();
+		this._dehydrateInactiveEntries();
 	}
 
 	/**
@@ -1660,6 +3652,8 @@ export class SessionManager {
 			fromHook,
 		};
 		this._appendEntry(entry);
+		this._rehydrateActiveBranch();
+		this._dehydrateInactiveEntries();
 		return entry.id;
 	}
 
@@ -1674,6 +3668,8 @@ export class SessionManager {
 		if (path.length === 0) {
 			throw new Error(`Entry ${leafId} not found`);
 		}
+		// Materialize any cold payloads before copying the path into a new session file or memory.
+		this._rehydrateEntries(path);
 
 		// Filter out LabelEntry from path - we'll recreate them from the resolved map.
 		// Because labels are real tree entries, later entries can be children of labels;
@@ -1751,6 +3747,12 @@ export class SessionManager {
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
+			this.entriesEpoch++;
+			this.entryByteSpans.clear();
+			this.coldEntryRestorers.clear();
+			this.coldFastIds.clear();
+			this.persistedFileBytes = 0;
+			this.coldEntryReader.clear();
 			this._buildIndex();
 
 			// Use the same rule as _persist(): write now if the branched path already
@@ -1758,6 +3760,7 @@ export class SessionManager {
 			if (this._hasConversation()) {
 				this._rewriteFile();
 				this.flushed = true;
+				this._dehydrateInactiveEntries();
 			} else {
 				this.flushed = false;
 			}
@@ -1782,6 +3785,12 @@ export class SessionManager {
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this.sessionId = newSessionId;
+		this.entriesEpoch++;
+		this.entryByteSpans.clear();
+		this.coldEntryRestorers.clear();
+		this.coldFastIds.clear();
+		this.persistedFileBytes = 0;
+		this.coldEntryReader.clear();
 		this._buildIndex();
 		return undefined;
 	}

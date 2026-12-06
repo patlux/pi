@@ -37,6 +37,7 @@ import type {
 	AssistantMessage,
 	AuthResult,
 	ImageContent,
+	Message,
 	Model,
 	ProviderHeaders,
 	SystemMessage,
@@ -64,7 +65,6 @@ import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
-import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	type CompactionPreparation,
@@ -80,8 +80,7 @@ import {
 	shouldCompact,
 } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
-import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
-import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
+import type { ToolHtmlRenderer } from "./export-html/index.ts";
 import {
 	type AgentActivityOutcome,
 	type BoundaryContextPreview,
@@ -950,6 +949,9 @@ export class AgentSession {
 			const entryId = this._findPersistedMessageEntryId(result);
 			return entryId ? [entryId] : [];
 		});
+		const leafBefore = this.sessionManager.getLeafId();
+		const entryCountBefore = this.sessionManager.getEntryCount();
+		const buildBoundaryContext = this._createBoundaryContextBuilder("turn_end");
 		const boundary = await this._extensionRunner.emitBoundary(
 			{
 				type: "turn_end",
@@ -960,10 +962,10 @@ export class AgentSession {
 				toolResultEntryIds,
 				outcome: this._lastActivityOutcome,
 			},
-			(entries) => this._buildBoundaryContext(entries, "turn_end"),
+			buildBoundaryContext,
 		);
-		this._commitBoundaryDrafts(boundary.entries);
-		if (boundary.continue && !this._buildBoundaryContext([], "turn_end").canContinue) {
+		this._commitBoundaryDrafts(boundary.entries, leafBefore, entryCountBefore);
+		if (boundary.continue && !buildBoundaryContext([]).canContinue) {
 			this._reportInvalidBoundaryContinuation("turn_end");
 			return false;
 		}
@@ -1083,13 +1085,12 @@ export class AgentSession {
 		return [...this.agent.peekQueuedMessages(), ...this._pendingCustomMessages];
 	}
 
-	private _buildBoundaryContext(
-		drafts: SessionBoundaryDraft[],
+	private _buildBoundaryPreviewFromProjection(
+		projection: SessionProjection,
+		llmMessages: Message[],
 		boundary: "turn_end" | "agent_before_settle",
 	): BoundaryContextPreview {
-		const projection = this._createBoundaryPreviewManager(drafts).buildSessionProjection();
 		const pendingMessages = this._getPendingBoundaryMessages();
-		const llmMessages = convertToLlm(projection.messages);
 		const finalRole = llmMessages[llmMessages.length - 1]?.role;
 		const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
 		const contextCanContinue = hasNonSystemContext && finalRole !== "assistant";
@@ -1108,7 +1109,53 @@ export class AgentSession {
 		};
 	}
 
-	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
+	private _createBoundaryContextBuilder(
+		boundary: "turn_end" | "agent_before_settle",
+	): (drafts: SessionBoundaryDraft[]) => BoundaryContextPreview {
+		let cachedLeafId: string | null | undefined;
+		let cachedEntryCount = -1;
+		let cachedProjection: SessionProjection | undefined;
+		let cachedLlmMessages: Message[] | undefined;
+
+		return (drafts: SessionBoundaryDraft[]) => {
+			let projection: SessionProjection;
+			let llmMessages: Message[];
+			if (drafts.length === 0) {
+				const leafId = this.sessionManager.getLeafId();
+				const entryCount = this.sessionManager.getEntryCount();
+				if (cachedProjection && cachedLlmMessages && cachedLeafId === leafId && cachedEntryCount === entryCount) {
+					projection = cachedProjection;
+					llmMessages = cachedLlmMessages;
+				} else {
+					projection = this.sessionManager.buildSessionProjection();
+					llmMessages = convertToLlm(projection.messages);
+					cachedLeafId = leafId;
+					cachedEntryCount = entryCount;
+					cachedProjection = projection;
+					cachedLlmMessages = llmMessages;
+				}
+			} else {
+				projection = this._createBoundaryPreviewManager(drafts).buildSessionProjection();
+				llmMessages = convertToLlm(projection.messages);
+			}
+			return this._buildBoundaryPreviewFromProjection(projection, llmMessages, boundary);
+		};
+	}
+
+	private _commitBoundaryDrafts(
+		drafts: SessionBoundaryDraft[],
+		leafBefore?: string | null,
+		entryCountBefore?: number,
+	): void {
+		if (
+			drafts.length === 0 &&
+			leafBefore !== undefined &&
+			entryCountBefore !== undefined &&
+			this.sessionManager.getLeafId() === leafBefore &&
+			this.sessionManager.getEntryCount() === entryCountBefore
+		) {
+			return;
+		}
 		const appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
 		this._refreshFinalizedContext();
 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
@@ -2126,13 +2173,16 @@ export class AgentSession {
 		this._isBeforeSettle = true;
 		this._abortDuringBeforeSettle = false;
 		try {
+			const leafBefore = this.sessionManager.getLeafId();
+			const entryCountBefore = this.sessionManager.getEntryCount();
+			const buildBoundaryContext = this._createBoundaryContextBuilder("agent_before_settle");
 			const result = await this._extensionRunner.emitBoundary(
 				{ type: "agent_before_settle", outcome: this._lastActivityOutcome },
-				(entries) => this._buildBoundaryContext(entries, "agent_before_settle"),
+				buildBoundaryContext,
 			);
-			this._commitBoundaryDrafts(result.entries);
+			this._commitBoundaryDrafts(result.entries, leafBefore, entryCountBefore);
 			this._flushPendingCustomMessages();
-			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
+			const finalContext = buildBoundaryContext([]);
 			if (this._abortDuringBeforeSettle) return false;
 			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
 			if (shouldContinue && !finalContext.canContinue) {
@@ -4503,6 +4553,10 @@ export class AgentSession {
 	 * @returns Path to exported file
 	 */
 	async exportToHtml(outputPath?: string, options: { themeName?: string } = {}): Promise<string> {
+		const [{ exportSessionToHtml }, { createToolHtmlRenderer }] = await Promise.all([
+			import("./export-html/index.ts"),
+			import("./export-html/tool-renderer.ts"),
+		]);
 		const themeName = [options.themeName, this.settingsManager.getTheme()].find(
 			(candidate) => candidate !== undefined && getThemeByName(candidate) !== undefined,
 		);
@@ -4541,6 +4595,7 @@ export class AgentSession {
 		if (!model) {
 			throw new Error("No model selected");
 		}
+		const { generateBugReportSummary } = await import("./bug-report.ts");
 		return generateBugReportSummary({
 			...(await this._getSummarizationRequestAuth(model, options.signal)),
 			messages: this.messages,

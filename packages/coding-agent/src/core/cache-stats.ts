@@ -166,9 +166,96 @@ export function collectCacheMisses(
  * `entries` must not yet contain `message` (message_end fires before persistence).
  */
 export function detectCacheMiss(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	message: AssistantMessage,
 	models: ModelPriceSource,
 ): CacheMiss | undefined {
-	return detectMiss(scan(entries, models).prev, message, models);
+	let prev: PreviousRequest | undefined;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type === "compaction" || entry.type === "branch_summary") {
+			break;
+		}
+		if (!prev) {
+			if (entry.type === "usage" && entry.kind === "cache_warm") {
+				const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+				if (promptTokens > 0) {
+					prev = {
+						promptTokens,
+						modelKey: `${entry.provider}/${entry.model}`,
+						timestamp: Date.parse(entry.timestamp),
+						reportedCache: true,
+					};
+					break;
+				}
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				prev = asPreviousRequest(entry.message, false);
+				if (prev?.reportedCache) break;
+			}
+		} else {
+			if (entry.type === "usage" && entry.kind === "cache_warm") {
+				const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+				if (promptTokens > 0) {
+					prev.reportedCache = true;
+					break;
+				}
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				const usage = entry.message.usage;
+				if (usage.input + usage.cacheRead + usage.cacheWrite > 0 && usage.cacheRead + usage.cacheWrite > 0) {
+					prev.reportedCache = true;
+					break;
+				}
+			}
+		}
+	}
+	return detectMiss(prev, message, models);
+}
+
+/**
+ * Detect a cache miss by walking a reverse entry visitor (avoids copying the full session array).
+ */
+export function detectCacheMissReverse(
+	forEachReverse: (visitor: (entry: SessionEntry) => boolean | undefined) => void,
+	message: AssistantMessage,
+	models: ModelPriceSource,
+): CacheMiss | undefined {
+	let prev: PreviousRequest | undefined;
+	forEachReverse((entry) => {
+		if (entry.type === "compaction" || entry.type === "branch_summary") {
+			return true;
+		}
+		if (!prev) {
+			if (entry.type === "usage" && entry.kind === "cache_warm") {
+				const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+				if (promptTokens > 0) {
+					prev = {
+						promptTokens,
+						modelKey: `${entry.provider}/${entry.model}`,
+						timestamp: Date.parse(entry.timestamp),
+						reportedCache: true,
+					};
+					return true;
+				}
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				prev = asPreviousRequest(entry.message, false);
+				if (prev?.reportedCache) return true;
+			}
+		} else {
+			if (entry.type === "usage" && entry.kind === "cache_warm") {
+				const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+				if (promptTokens > 0) {
+					prev.reportedCache = true;
+					return true;
+				}
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				const usage = entry.message.usage;
+				if (usage.input + usage.cacheRead + usage.cacheWrite > 0 && usage.cacheRead + usage.cacheWrite > 0) {
+					prev.reportedCache = true;
+					return true;
+				}
+			}
+		}
+		return false;
+	});
+	return detectMiss(prev, message, models);
 }
