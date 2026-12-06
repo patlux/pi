@@ -1,0 +1,642 @@
+#!/usr/bin/env node
+
+// Portable benchmark & cryptographic equivalence runner for Pi.
+// Runs each workload in an isolated subprocess under either Node.js or Bun,
+// measuring wall time, CPU time, RSS / peak memory, and SHA-256 output hashes.
+
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+
+function sha256(str) {
+	return createHash("sha256").update(str).digest("hex").slice(0, 16);
+}
+
+function runGc() {
+	if (typeof globalThis.Bun?.gc === "function") {
+		globalThis.Bun.gc(true);
+	} else if (typeof globalThis.gc === "function") {
+		globalThis.gc();
+	}
+}
+
+function getProcessMemory(pid) {
+	const mem = process.memoryUsage();
+	const rssMb = +(mem.rss / 1048576).toFixed(1);
+	const heapMb = +(mem.heapUsed / 1048576).toFixed(1);
+	let physMb = null;
+	let peakMb = null;
+
+	if (process.platform === "darwin") {
+		try {
+			const out = execFileSync("footprint", ["-p", String(pid)], { encoding: "utf8" });
+			const phys = out.match(/phys_footprint:\s+(\d+(?:\.\d+)?)\s*(KB|MB|GB)/);
+			const peak = out.match(/phys_footprint_peak:\s+(\d+(?:\.\d+)?)\s*(KB|MB|GB)/);
+			const toMb = (m) => {
+				if (!m) return null;
+				const v = Number(m[1]);
+				if (m[2] === "GB") return +(v * 1024).toFixed(1);
+				if (m[2] === "KB") return +(v / 1024).toFixed(1);
+				return +v.toFixed(1);
+			};
+			physMb = toMb(phys);
+			peakMb = toMb(peak);
+		} catch {
+			// footprint may be unavailable in restricted sandboxes.
+		}
+	} else if (process.platform === "linux") {
+		try {
+			const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+			const vmRss = status.match(/VmRSS:\s+(\d+)\s+kB/);
+			const vmHwm = status.match(/VmHWM:\s+(\d+)\s+kB/);
+			if (vmRss) physMb = +(Number(vmRss[1]) / 1024).toFixed(1);
+			if (vmHwm) peakMb = +(Number(vmHwm[1]) / 1024).toFixed(1);
+		} catch {
+			// Ignore if /proc is unavailable.
+		}
+	}
+
+	if (peakMb === null && typeof process.resourceUsage === "function") {
+		const maxRss = process.resourceUsage().maxRSS;
+		// On macOS maxRSS is in bytes; on Linux it is in kilobytes.
+		peakMb =
+			process.platform === "darwin" ? +(maxRss / 1048576).toFixed(1) : +(maxRss / 1024).toFixed(1);
+	}
+
+	return { rssMb, heapMb, physMb, peakMb };
+}
+
+function resolveDistPaths(root) {
+	const resolved = path.resolve(root);
+	if (fs.existsSync(path.join(resolved, "packages/coding-agent/dist/index.js"))) {
+		return {
+			tui: path.join(resolved, "packages/tui/dist"),
+			ai: path.join(resolved, "packages/ai/dist"),
+			agent: path.join(resolved, "packages/coding-agent/dist"),
+			nodeModules: path.join(resolved, "node_modules"),
+		};
+	}
+	const nm = path.join(resolved, "lib/pi/node_modules");
+	return {
+		tui: path.join(nm, "@earendil-works/pi-tui/dist"),
+		ai: path.join(nm, "@earendil-works/pi-ai/dist"),
+		agent: path.join(nm, "@earendil-works/pi-coding-agent/dist"),
+		nodeModules: nm,
+	};
+}
+
+async function importFrom(filePath) {
+	return import(pathToFileURL(filePath).href);
+}
+
+async function runWorker(rootArg, workload, fixturesJson) {
+	const paths = resolveDistPaths(rootArg);
+	const fixtures = JSON.parse(fixturesJson);
+
+	if (workload === "B1_session_open_giant") {
+		const sessionPath = fixtures.giantSessionPath;
+		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
+		const { addUsageToTotals, createUsageTotals } = await importFrom(path.join(paths.agent, "core/usage-totals.js"));
+
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const sm = SessionManager.open(sessionPath);
+		const openMs = performance.now() - t0;
+
+		const ctx = sm.buildSessionContext();
+		const totals = createUsageTotals();
+		let latestCacheHitRate;
+		const visit = (entry) => {
+			if (entry.type === "usage") addUsageToTotals(totals, entry.usage);
+			else if (entry.type === "message" && entry.message.role === "assistant") {
+				addUsageToTotals(totals, entry.message.usage);
+				const p = entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
+				latestCacheHitRate = p > 0 ? (entry.message.usage.cacheRead / p) * 100 : undefined;
+			} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+				addUsageToTotals(totals, entry.message.usage);
+			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+				addUsageToTotals(totals, entry.usage);
+			}
+		};
+		if (typeof sm.forEachEntry === "function") sm.forEachEntry(visit);
+		else for (const e of sm.getEntries()) visit(e);
+
+		const startupTotalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		runGc();
+		await new Promise((r) => setTimeout(r, 50));
+		const mem = getProcessMemory(process.pid);
+
+		// Equivalence check runs AFTER memory measurement so rehydrating cold samples does not skew RSS.
+		const branchIds = sm.getBranch().map((e) => e.id);
+		const sampleIdx = [0, 50, 2000, 10000, 20000].filter((i) => i < branchIds.length);
+		const samples = sampleIdx.map((i) => JSON.stringify(sm.getEntry(branchIds[i])));
+		const earlyTarget = branchIds[Math.min(50, branchIds.length - 1)];
+		sm.branch(earlyTarget);
+		const earlyCtxHash = sha256(JSON.stringify(sm.buildSessionContext()));
+
+		const eqPayload = JSON.stringify({
+			entryCount: sm.getEntryCount(),
+			sessionId: sm.getSessionId(),
+			branchLen: branchIds.length,
+			branchHash: sha256(branchIds.join(",")),
+			activeCtxHash: sha256(JSON.stringify(ctx)),
+			totals: {
+				input: totals.input,
+				output: totals.output,
+				cacheRead: totals.cacheRead,
+				cacheWrite: totals.cacheWrite,
+				cost: totals.cost.toFixed(6),
+				ch: latestCacheHitRate !== undefined ? latestCacheHitRate.toFixed(4) : null,
+			},
+			samplesHash: sha256(samples.join("\n")),
+			earlyCtxHash,
+		});
+
+		return {
+			workload,
+			openMs: +openMs.toFixed(1),
+			startupTotalMs: +startupTotalMs.toFixed(1),
+			cpuMs: +cpuMs.toFixed(1),
+			rssMb: mem.rssMb,
+			heapMb: mem.heapMb,
+			physMb: mem.physMb,
+			peakMb: mem.peakMb,
+			coldEntries: typeof sm.getColdEntryCount === "function" ? sm.getColdEntryCount() : 0,
+			eqHash: sha256(eqPayload),
+		};
+	}
+
+	if (workload === "B2_resume_session_list") {
+		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
+		const resumeDir = fixtures.resumeDir;
+		const cwd = "/workspace/synthetic-project";
+
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const list = await SessionManager.list(cwd, resumeDir);
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		const normalized = list
+			.map((item) => ({
+				id: item.id,
+				name: item.name ?? null,
+				messageCount: item.messageCount,
+				firstMessage: item.firstMessage,
+				created: item.created.getTime(),
+				modified: item.modified.getTime(),
+			}))
+			.sort((a, b) => a.id.localeCompare(b.id));
+
+		return {
+			workload,
+			sessions: normalized.length,
+			totalMs: +totalMs.toFixed(1),
+			cpuMs: +cpuMs.toFixed(1),
+			eqHash: sha256(JSON.stringify(normalized)),
+		};
+	}
+
+	if (workload === "B3_tui_main_screen_10k") {
+		const { TuiMainScreen, Container, Markdown, setCapabilities } = await importFrom(path.join(paths.tui, "index.js"));
+		const { AssistantMessageComponent } = await importFrom(
+			path.join(paths.agent, "modes/interactive/components/assistant-message.js"),
+		);
+		const { initTheme, getMarkdownTheme } = await importFrom(path.join(paths.agent, "modes/interactive/theme/theme.js"));
+		setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+		initTheme("dark");
+		const mdTheme = getMarkdownTheme();
+
+		const chunks = [];
+		const term = {
+			columns: 120,
+			rows: 40,
+			start() {},
+			stop() {},
+			drainInput: async () => {},
+			write(d) {
+				chunks.push(d);
+			},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			kittyProtocolActive: false,
+		};
+
+		const tui = new TuiMainScreen(term);
+		const chat = new Container();
+		for (let i = 0; i < 400; i++) {
+			const block = Array.from(
+				{ length: 24 },
+				(_, l) => `- Turn **${i}** line ${l}: \`const value_${i}_${l} = ${i * 24 + l};\` with prose text`,
+			).join("\n");
+			chat.addChild(new Markdown(block, 1, 0, mdTheme));
+		}
+		const mkStreamMsg = (n) => ({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Checking implementation details carefully." },
+				{ type: "text", text: `Streaming answer:\n\n${"Token chunk with **bold** and `code`. ".repeat(n)}` },
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 100,
+				output: n * 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 100 + n * 10,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		});
+		const liveMsg = new AssistantMessageComponent(mkStreamMsg(1), false, mdTheme);
+		chat.addChild(liveMsg);
+		tui.addChild(chat);
+		tui.start();
+		tui.doRender();
+		const totalLines = tui.previousLines?.length ?? 0;
+		chunks.length = 0;
+
+		runGc();
+		const rss0 = process.memoryUsage.rss();
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		for (let f = 2; f <= 61; f++) {
+			liveMsg.updateContent(mkStreamMsg(f), f < 61);
+			tui.doRender();
+		}
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+		const rssChurnMb = (process.memoryUsage.rss() - rss0) / 1048576;
+		const outputHash = sha256(chunks.join(""));
+		tui.stop();
+
+		return {
+			workload,
+			totalLines,
+			totalMs: +totalMs.toFixed(2),
+			msPerFrame: +(totalMs / 60).toFixed(3),
+			cpuMs: +cpuMs.toFixed(2),
+			rssChurnMb: +rssChurnMb.toFixed(1),
+			eqHash: outputHash,
+		};
+	}
+
+	if (workload === "B4_markdown_stream_long") {
+		const { setCapabilities } = await importFrom(path.join(paths.tui, "index.js"));
+		const { AssistantMessageComponent } = await importFrom(
+			path.join(paths.agent, "modes/interactive/components/assistant-message.js"),
+		);
+		const { initTheme, getMarkdownTheme } = await importFrom(path.join(paths.agent, "modes/interactive/theme/theme.js"));
+		setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+		initTheme("dark");
+		const mdTheme = getMarkdownTheme();
+
+		const sections = [];
+		for (let s = 0; s < 12; s++) {
+			sections.push(`## Section ${s + 1}: Architecture & Performance Analysis\n`);
+			sections.push(
+				`Here is a detailed explanation of **optimization #${s + 1}** with inline \`code_symbol_${s}\` and [a link](https://example.com/doc/${s}).\n`,
+			);
+			sections.push(
+				`- Bullet item A for section ${s} explaining cache locality and zero-copy buffer reuse\n- Bullet item B with *emphasis* and \`visibleWidth()\` fast paths\n- Bullet item C verifying exact functional equivalence\n`,
+			);
+			sections.push(
+				`\`\`\`ts\nexport function processBatch_${s}(items: readonly string[]): number {\n\tlet total = 0;\n\tfor (let i = 0; i < items.length; i++) {\n\t\ttotal += items[i].length * ${s + 1};\n\t}\n\treturn total;\n}\n\`\`\`\n`,
+			);
+			if (s % 3 === 0) {
+				sections.push(
+					`| Metric | Before | After | Delta |\n| --- | ---: | ---: | ---: |\n| Frame time | 3.03 ms | 0.04 ms | 75x |\n| Heap | 324 MB | 24 MB | -93% |\n`,
+				);
+			}
+		}
+		const fullText = sections.join("\n");
+		const steps = 120;
+		const mkMsg = (text) => ({
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		});
+
+		const comp = new AssistantMessageComponent(undefined, false, mdTheme);
+		const snapshots = [];
+		runGc();
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		for (let step = 1; step <= steps; step++) {
+			const end = Math.floor((fullText.length * step) / steps);
+			comp.updateContent(mkMsg(fullText.slice(0, end)), step < steps);
+			const lines = comp.render(100);
+			if (step === 10 || step === 40 || step === 80 || step === steps) {
+				snapshots.push(lines.join("\n"));
+			}
+		}
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		return {
+			workload,
+			chars: fullText.length,
+			totalMs: +totalMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			eqHash: sha256(snapshots.join("\n===\n")),
+		};
+	}
+
+	if (workload === "B5_tui_utils_hotpath") {
+		const { visibleWidth, truncateToWidth, wrapTextWithAnsi, sliceByColumn } = await importFrom(
+			path.join(paths.tui, "utils.js"),
+		);
+		const sampleLines = [
+			"Plain printable ASCII line representing normal terminal output in a long chat transcript with zero escape codes.",
+			"\x1b[38;2;130;170;255mexport\x1b[0m \x1b[38;2;199;146;234mfunction\x1b[0m \x1b[38;2;130;170;255mrenderFrame\x1b[0m(width: \x1b[38;2;247;140;108mnumber\x1b[0m): \x1b[38;2;255;203;107mreadonly string[]\x1b[0m {",
+			"\x1b[2m~/workspace/project (main) • long-session-title-with-umlauts-äöüß\x1b[0m   \x1b[33m74.2%/1.0M (auto)\x1b[0m",
+			"\x1b]8;;https://example.com/docs/path\x07\x1b[36mClick here for documentation\x1b[0m\x1b]8;;\x07 — with umlauts äöüß, emoji 🚀, and CJK 日本語テスト!",
+			"  \x1b[32m+  const result = computeDelta(previousLines, nextLines, viewportTop);\x1b[0m",
+			"\tIndented\tline\twith\ttabs\tand\x1b[1m bold \x1b[22msegments across 100 characters of terminal width padding.",
+		];
+
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		let widthSum = 0;
+		const eqSamples = [];
+		const iters = 6000;
+		for (let i = 0; i < iters; i++) {
+			for (let j = 0; j < sampleLines.length; j++) {
+				const line = sampleLines[j];
+				const w = visibleWidth(line);
+				widthSum += w;
+				const tr = truncateToWidth(line, 72);
+				const sl = sliceByColumn(line, 4, 60);
+				if (i === 0) {
+					const wr = wrapTextWithAnsi(line, 72);
+					eqSamples.push(`${w}|${tr}|${sl}|${wr.join("\\n")}`);
+				} else if (i < 1500) {
+					wrapTextWithAnsi(line, 72);
+				}
+			}
+		}
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		return {
+			workload,
+			totalMs: +totalMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			widthSum,
+			eqHash: sha256(`${widthSum}\n${eqSamples.join("\n")}`),
+		};
+	}
+
+	if (workload === "B6_tree_selector_25k") {
+		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
+		const { TreeSelectorComponent } = await importFrom(
+			path.join(paths.agent, "modes/interactive/components/tree-selector.js"),
+		);
+		const { initTheme } = await importFrom(path.join(paths.agent, "modes/interactive/theme/theme.js"));
+		initTheme("dark");
+		const sm = SessionManager.open(fixtures.giantSessionPath);
+		runGc();
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const tree = sm.getTree();
+		const selector = new TreeSelectorComponent(
+			tree,
+			sm.getLeafId(),
+			120,
+			() => {},
+			() => {},
+			() => {},
+		);
+		const firstFrame = selector.render(120);
+		const openRenderMs = performance.now() - t0;
+
+		const frames = [firstFrame.join("\n")];
+		for (let i = 0; i < 20; i++) {
+			selector.handleInput("\x1b[A");
+			frames.push(selector.render(120).join("\n"));
+		}
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		return {
+			workload,
+			openRenderMs: +openRenderMs.toFixed(1),
+			totalMs: +totalMs.toFixed(1),
+			cpuMs: +cpuMs.toFixed(1),
+			eqHash: sha256(frames.join("\n---\n")),
+		};
+	}
+
+	if (workload === "B7_turn_loop_25k") {
+		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
+		const { FooterComponent } = await importFrom(path.join(paths.agent, "modes/interactive/components/footer.js"));
+		const { detectCacheMiss } = await importFrom(path.join(paths.agent, "core/cache-stats.js"));
+		const { initTheme } = await importFrom(path.join(paths.agent, "modes/interactive/theme/theme.js"));
+		initTheme("dark");
+
+		const sm = SessionManager.inMemory("/workspace/synthetic-project");
+		const mkMsg = (i) => ({
+			role: "assistant",
+			content: [{ type: "text", text: `turn ${i}` }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 100,
+				output: 20,
+				cacheRead: 50_000,
+				cacheWrite: 100,
+				totalTokens: 50_220,
+				cost: { input: 0.001, output: 0.001, cacheRead: 0.001, cacheWrite: 0.001, total: 0.004 },
+			},
+			stopReason: "stop",
+			timestamp: 1_700_000_000_000 + i * 1000,
+		});
+		for (let i = 0; i < 24_800; i++) sm.appendMessage(mkMsg(i));
+		const kept = sm.appendMessage({ role: "user", content: "active question", timestamp: 1_700_030_000_000 });
+		sm.appendCompaction("Compacted summary", kept, 150_000);
+
+		const modelRuntime = { isUsingSubscription: () => false, getCostRate: () => undefined };
+		const session = {
+			state: {
+				model: { id: "claude-sonnet-4-5", provider: "anthropic", contextWindow: 1_000_000, reasoning: true },
+				thinkingLevel: "high",
+			},
+			sessionManager: sm,
+			getContextUsage: () => ({ contextWindow: 1_000_000, percent: 18.4 }),
+			routedModel: undefined,
+			modelRuntime,
+		};
+		const footerData = {
+			getGitBranch: () => "main",
+			getExtensionStatuses: () => new Map([["bench", "ready"]]),
+			getAvailableProviderCount: () => 2,
+			onBranchChange: () => () => {},
+		};
+		const footer = new FooterComponent(session, footerData);
+		footer.render(120);
+
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const eqOut = [];
+		for (let i = 0; i < 100; i++) {
+			const msg = mkMsg(25_000 + i);
+			const miss = detectCacheMiss(sm.getEntries(), msg, modelRuntime);
+			sm.appendMessage(msg);
+			const proj = sm.buildSessionProjection();
+			const fl = footer.render(120);
+			if (i === 0 || i === 99) eqOut.push(`${proj.messages.length}|${Boolean(miss)}|${fl.join("|")}`);
+		}
+		for (let i = 0; i < 500; i++) footer.render(120);
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		return {
+			workload,
+			totalMs: +totalMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			eqHash: sha256(eqOut.join("\n")),
+		};
+	}
+
+	if (workload === "B8_startup_and_highlight") {
+		const emptyAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bench-agent-"));
+		try {
+			const cpu0 = process.cpuUsage();
+			const t0 = performance.now();
+			const { DefaultResourceLoader } = await importFrom(path.join(paths.agent, "index.js"));
+			const { loadAllHighlightLanguages, highlight } = await importFrom(
+				path.join(paths.agent, "utils/syntax-highlight.js"),
+			);
+			const loader = new DefaultResourceLoader({
+				cwd: emptyAgentDir,
+				agentDir: emptyAgentDir,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			});
+			await loader.reload();
+			await loadAllHighlightLanguages();
+			const startupMs = performance.now() - t0;
+			const cpuDelta = process.cpuUsage(cpu0);
+			const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+			runGc();
+			await new Promise((r) => setTimeout(r, 50));
+			const mem = getProcessMemory(process.pid);
+
+			// Verify identical highlighting output for both an eager and a deferred grammar.
+			const theme = {
+				keyword: (s) => `<k>${s}</k>`,
+				attr: (s) => `<a>${s}</a>`,
+				string: (s) => `<s>${s}</s>`,
+				number: (s) => `<n>${s}</n>`,
+			};
+			const tsOut = highlight("export const answer = 42;", { language: "typescript", theme });
+			const yamlOut = highlight("service: pi\nport: 8080\n", { language: "yaml", theme });
+
+			return {
+				workload,
+				startupMs: +startupMs.toFixed(1),
+				cpuMs: +cpuMs.toFixed(1),
+				rssMb: mem.rssMb,
+				heapMb: mem.heapMb,
+				physMb: mem.physMb,
+				peakMb: mem.peakMb,
+				eqHash: sha256(`${tsOut}\n---\n${yamlOut}`),
+			};
+		} finally {
+			fs.rmSync(emptyAgentDir, { recursive: true, force: true });
+		}
+	}
+
+	throw new Error(`Unknown workload: ${workload}`);
+}
+
+export const ALL_WORKLOADS = [
+	"B1_session_open_giant",
+	"B2_resume_session_list",
+	"B3_tui_main_screen_10k",
+	"B4_markdown_stream_long",
+	"B5_tui_utils_hotpath",
+	"B6_tree_selector_25k",
+	"B7_turn_loop_25k",
+	"B8_startup_and_highlight",
+];
+
+if (process.argv[2] === "--worker") {
+	const [, , , rootArg, workload, fixturesJson] = process.argv;
+	const result = await runWorker(rootArg, workload, fixturesJson);
+	console.log(JSON.stringify(result));
+	process.exit(0);
+}
+
+// Standalone CLI invocation: node bench/run.mjs <repo-root> <fixtures-manifest.json> [workloads...]
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+	const targetRoot = process.argv[2];
+	const manifestPath = process.argv[3];
+	const requested = process.argv.slice(4);
+	if (!targetRoot || !manifestPath) {
+		console.error("Usage: node bench/run.mjs <repo-root> <fixtures-manifest.json> [workload...]");
+		process.exit(1);
+	}
+	const fixturesJson = fs.readFileSync(manifestPath, "utf8");
+	const paths = resolveDistPaths(targetRoot);
+	const list = requested.length > 0 ? requested : ALL_WORKLOADS;
+	const runtimeBin = process.execPath;
+	const runtimeArgs = process.versions.bun ? ["--no-install"] : ["--expose-gc"];
+	const results = {};
+
+	for (const w of list) {
+		const out = execFileSync(runtimeBin, [...runtimeArgs, __filename, "--worker", targetRoot, w, fixturesJson], {
+			env: {
+				...process.env,
+				PI_OFFLINE: "1",
+				PI_TELEMETRY: "0",
+				PI_SKIP_VERSION_CHECK: "1",
+				NODE_PATH: paths.nodeModules,
+			},
+			encoding: "utf8",
+			maxBuffer: 16 * 1024 * 1024,
+		}).trim();
+		const lastLine = out.split("\n").pop();
+		results[w] = JSON.parse(lastLine);
+	}
+
+	console.log(JSON.stringify(results, null, 2));
+}

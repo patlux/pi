@@ -1,6 +1,7 @@
 node_modules
 dist/
 .artifacts/
+.bench-fixtures/
 *.log
 .DS_Store
 *.tsbuildinfo
