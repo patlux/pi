@@ -55,9 +55,10 @@ jobs:
           set -euo pipefail
 
           VERSION="${RELEASE_TAG#v}"
+          BASE_VERSION="${VERSION%%-*}"
           mkdir -p release-assets
           ./scripts/create-source-archive.sh \
-            --version "${VERSION}" \
+            --version "${BASE_VERSION}" \
             --ref HEAD \
             --out "release-assets/pi-${VERSION}-source.tar.gz"
 
@@ -66,10 +67,11 @@ jobs:
           set -euo pipefail
 
           VERSION="${RELEASE_TAG#v}"
+          BASE_VERSION="${VERSION%%-*}"
           build_root="$(mktemp -d)"
           trap 'rm -rf "${build_root}"' EXIT
           tar -xzf "release-assets/pi-${VERSION}-source.tar.gz" -C "${build_root}"
-          "${build_root}/pi-${VERSION}/scripts/build-binaries.sh" \
+          "${build_root}/pi-${BASE_VERSION}/scripts/build-binaries.sh" \
             --offline-model-data \
             --out "${GITHUB_WORKSPACE}/packages/coding-agent/binaries"
 
