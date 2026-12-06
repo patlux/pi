@@ -2,11 +2,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
-import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { getChildLinesPrefixMeta, isImmutableChildLines, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
+
+function stripOsc133Prefix(line: string): string {
+	return line.charCodeAt(0) === 0x1b && line.startsWith("\x1b]133;") ? line.replace(OSC133_ZONE_PREFIX, "") : line;
+}
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
 const MAX_RENDER_WRITE_CHARS = 1024 * 1024;
@@ -127,6 +131,10 @@ export interface TuiMainScreenRenderState {
 export class TuiMainScreen extends TuiBase implements TUI {
 	readonly mode = "regular" as const;
 	private previousLines: string[] = [];
+	private previousRawLines: string[] = [];
+	private previousRawLinesRef: readonly string[] | undefined;
+	private previousHasKittySequence = false;
+	private previousShowHardwareCursor = false;
 	private previousKittyImageIds = new Set<number>();
 	private previousWidth = 0;
 	private previousHeight = 0;
@@ -149,6 +157,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
 		this.previousLines = state.previousLines.map((line) => (isImageLine(line) ? "" : line));
+		this.previousRawLines = [];
+		this.previousRawLinesRef = undefined;
+		this.previousHasKittySequence = false;
+		this.previousShowHardwareCursor = false;
 		this.previousKittyImageIds = new Set();
 		this.previousWidth = state.previousWidth;
 		this.previousHeight = state.previousHeight;
@@ -160,6 +172,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	protected override resetRenderState(): void {
 		this.previousLines = [];
+		this.previousRawLines = [];
+		this.previousRawLinesRef = undefined;
+		this.previousHasKittySequence = false;
+		this.previousShowHardwareCursor = false;
 		this.previousWidth = -1;
 		this.previousHeight = -1;
 		this.cursorRow = 0;
@@ -263,28 +279,173 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return targetScreenRow - currentScreenRow;
 		};
 
-		// Render all components to get new lines
-		// Resolve fake cursors before compositing so overlays and line slicing see plain SGR codes
-		// Drop OSC 133 markers: the terminal reads 133;A as a new shell prompt, which ends program status (OSC 7501)
-		let newLines = this.resolveFakeCursors(this.render(width).map((line) => line.replace(OSC133_ZONE_PREFIX, "")));
+		// Render all components to get new lines.
+		// Resolve fake cursors before compositing so overlays and line slicing see plain SGR codes.
+		// Drop OSC 133 markers: the terminal reads 133;A as a new shell prompt, which ends program status (OSC 7501).
+		const rawLines = this.render(width);
+		const rawIsImmutable = isImmutableChildLines(rawLines);
+		let materializedNewLines: string[] | undefined;
+		let tailLines: string[] | undefined;
+		let tailStart = 0;
+		let cursorPos: { row: number; col: number } | null;
+		let hasKittySequence = false;
 
-		// Composite overlays into the rendered lines (before differential compare)
 		if (this.hasOverlayEntries) {
-			newLines = this.compositeOverlays(newLines, width, height);
+			let overlayLines = this.resolveFakeCursors(rawLines.map(stripOsc133Prefix));
+			overlayLines = this.compositeOverlays(overlayLines, width, height);
+			cursorPos = this.extractCursorPosition(overlayLines, height);
+			overlayLines = this.applyLineResets(overlayLines);
+			for (let i = 0; i < overlayLines.length; i++) {
+				if (overlayLines[i].includes(KITTY_SEQUENCE_PREFIX)) {
+					hasKittySequence = true;
+					break;
+				}
+			}
+			materializedNewLines = overlayLines;
+		} else {
+			const viewportStart = Math.max(0, rawLines.length - height);
+			const sameFrameConfig =
+				!widthChanged &&
+				!heightChanged &&
+				this.previousLines.length > 0 &&
+				this.previousShowHardwareCursor === this.getShowHardwareCursor();
+
+			// O(viewport) prefix fast path: when rawLines shares an immutable unchanged prefix
+			// with the previous frame and no Kitty images are active, skip copying/normalizing/diffing scrollback.
+			if (sameFrameConfig && !this.previousHasKittySequence && this.previousRawLinesRef !== undefined) {
+				if (rawLines === this.previousRawLinesRef) {
+					tailStart = Math.min(rawLines.length, viewportStart, this.previousLines.length);
+				} else {
+					const meta = getChildLinesPrefixMeta(rawLines);
+					if (meta && meta.previousLinesRef === this.previousRawLinesRef) {
+						tailStart = Math.min(meta.unchangedPrefixLines, viewportStart, this.previousLines.length);
+					}
+				}
+			}
+
+			if (tailStart > 0) {
+				const tailLen = rawLines.length - tailStart;
+				const tail = new Array<string>(tailLen);
+				const prevRaw = this.previousRawLinesRef ?? this.previousRawLines;
+				const prevLines = this.previousLines;
+				for (let i = tailStart; i < viewportStart; i++) {
+					const rawLine = rawLines[i];
+					if (i < prevRaw.length && i < prevLines.length && rawLine === prevRaw[i]) {
+						tail[i - tailStart] = prevLines[i];
+					} else {
+						const normalized = this.applyLineReset(this.resolveFakeCursorLine(stripOsc133Prefix(rawLine)));
+						tail[i - tailStart] = normalized;
+						if (!hasKittySequence && normalized.includes(KITTY_SEQUENCE_PREFIX)) {
+							hasKittySequence = true;
+						}
+					}
+				}
+				for (let i = viewportStart; i < rawLines.length; i++) {
+					tail[i - tailStart] = this.resolveFakeCursorLine(stripOsc133Prefix(rawLines[i]));
+				}
+				const localCursorPos = this.extractCursorPosition(tail, height);
+				cursorPos = localCursorPos ? { row: localCursorPos.row + tailStart, col: localCursorPos.col } : null;
+				for (let i = viewportStart; i < rawLines.length; i++) {
+					const normalized = this.applyLineReset(tail[i - tailStart]);
+					tail[i - tailStart] = normalized;
+					if (!hasKittySequence && normalized.includes(KITTY_SEQUENCE_PREFIX)) {
+						hasKittySequence = true;
+					}
+				}
+				tailLines = tail;
+			} else {
+				const prevRaw = this.previousRawLinesRef ?? this.previousRawLines;
+				const canReuseScrollback = sameFrameConfig && prevRaw.length > 0;
+				const nextLines = new Array<string>(rawLines.length);
+				const prevLines = this.previousLines;
+				const prevHasKitty = this.previousHasKittySequence;
+				for (let i = 0; i < viewportStart; i++) {
+					const rawLine = rawLines[i];
+					if (canReuseScrollback && i < prevRaw.length && i < prevLines.length && rawLine === prevRaw[i]) {
+						const reused = prevLines[i];
+						nextLines[i] = reused;
+						if (prevHasKitty && !hasKittySequence && reused.includes(KITTY_SEQUENCE_PREFIX)) {
+							hasKittySequence = true;
+						}
+					} else {
+						const normalized = this.applyLineReset(this.resolveFakeCursorLine(stripOsc133Prefix(rawLine)));
+						nextLines[i] = normalized;
+						if (!hasKittySequence && normalized.includes(KITTY_SEQUENCE_PREFIX)) {
+							hasKittySequence = true;
+						}
+					}
+				}
+				for (let i = viewportStart; i < rawLines.length; i++) {
+					nextLines[i] = this.resolveFakeCursorLine(stripOsc133Prefix(rawLines[i]));
+				}
+				cursorPos = this.extractCursorPosition(nextLines, height);
+				for (let i = viewportStart; i < nextLines.length; i++) {
+					const normalized = this.applyLineReset(nextLines[i]);
+					nextLines[i] = normalized;
+					if (!hasKittySequence && normalized.includes(KITTY_SEQUENCE_PREFIX)) {
+						hasKittySequence = true;
+					}
+				}
+				materializedNewLines = nextLines;
+			}
 		}
 
-		// Extract cursor position before applying line resets (marker must be found first)
-		const cursorPos = this.extractCursorPosition(newLines, height);
+		const newLinesLength = materializedNewLines ? materializedNewLines.length : rawLines.length;
+		const getNewLine = (index: number): string =>
+			materializedNewLines
+				? materializedNewLines[index]
+				: index < tailStart
+					? this.previousLines[index]
+					: tailLines![index - tailStart];
+		const ensureNewLines = (): string[] => {
+			if (!materializedNewLines) {
+				materializedNewLines = this.previousLines.slice(0, tailStart).concat(tailLines!);
+			}
+			return materializedNewLines;
+		};
 
-		newLines = this.applyLineResets(newLines);
+		const storeRawSnapshot = (): void => {
+			if (this.hasOverlayEntries) {
+				this.previousRawLinesRef = undefined;
+				this.previousRawLines = [];
+			} else if (rawIsImmutable) {
+				this.previousRawLinesRef = rawLines;
+				this.previousRawLines = [];
+			} else {
+				this.previousRawLinesRef = undefined;
+				this.previousRawLines = rawLines.slice();
+			}
+		};
+
+		const updatePreviousRenderSnapshot = (): void => {
+			if (!materializedNewLines && tailLines !== undefined) {
+				this.previousLines.length = newLinesLength;
+				for (let k = 0; k < tailLines.length; k++) {
+					this.previousLines[tailStart + k] = tailLines[k];
+				}
+			} else {
+				this.previousLines = ensureNewLines();
+			}
+			storeRawSnapshot();
+			this.previousShowHardwareCursor = this.getShowHardwareCursor();
+			this.previousHasKittySequence = hasKittySequence;
+			if (hasKittySequence) {
+				this.previousKittyImageIds = this.collectKittyImageIds(this.previousLines);
+			} else {
+				this.previousKittyImageIds.clear();
+			}
+		};
 
 		// Helper to clear scrollback and viewport and render all new lines
 		const fullRender = (clear: boolean): void => {
+			const newLines = ensureNewLines();
 			this.fullRedrawCount += 1;
 			const output = new BoundedTerminalWriter((data) => this.terminal.write(data));
 			output.append("\x1b[?2026h"); // Begin synchronized output
 			if (clear) {
-				output.append(this.deleteKittyImages(this.previousKittyImageIds));
+				if (this.previousKittyImageIds.size > 0) {
+					output.append(this.deleteKittyImages(this.previousKittyImageIds));
+				}
 				output.append("\x1b[2J\x1b[H\x1b[3J"); // Clear screen, home, then clear scrollback
 			}
 			for (let i = 0; i < newLines.length; i++) {
@@ -317,8 +478,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			const bufferLength = Math.max(height, newLines.length);
 			this.previousViewportTop = Math.max(0, bufferLength - height);
 			this.positionHardwareCursor(cursorPos, newLines.length);
-			this.previousLines = newLines;
-			this.previousKittyImageIds = this.collectKittyImageIds(newLines);
+			updatePreviousRenderSnapshot();
 			this.previousWidth = width;
 			this.previousHeight = height;
 		};
@@ -327,7 +487,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const logRedraw = (reason: string): void => {
 			if (redrawLogDirectory === undefined) return;
 			const logPath = path.join(redrawLogDirectory, "pi-tui-debug.log");
-			const msg = `[${new Date().toISOString()}] fullRender: ${reason} (prev=${this.previousLines.length}, new=${newLines.length}, height=${height})\n`;
+			const msg = `[${new Date().toISOString()}] fullRender: ${reason} (prev=${this.previousLines.length}, new=${newLinesLength}, height=${height})\n`;
 			fs.mkdirSync(path.dirname(logPath), { recursive: true });
 			fs.appendFileSync(logPath, msg);
 		};
@@ -358,19 +518,19 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// Content shrunk below the working area and no overlays - re-render to clear empty rows
 		// (overlays need the padding, so only do this when no overlays are active)
 		// Configurable via setClearOnShrink()
-		if (this.getClearOnShrink() && newLines.length < this.maxLinesRendered && !this.hasOverlayEntries) {
+		if (this.getClearOnShrink() && newLinesLength < this.maxLinesRendered && !this.hasOverlayEntries) {
 			logRedraw(`clearOnShrink (maxLinesRendered=${this.maxLinesRendered})`);
 			fullRender(true);
 			return;
 		}
 
-		// Find first and last changed lines
+		// Find first and last changed lines (starts at tailStart when prefix is provably unchanged).
 		let firstChanged = -1;
 		let lastChanged = -1;
-		const maxLines = Math.max(newLines.length, this.previousLines.length);
-		for (let i = 0; i < maxLines; i++) {
+		const maxLines = Math.max(newLinesLength, this.previousLines.length);
+		for (let i = tailStart; i < maxLines; i++) {
 			const oldLine = i < this.previousLines.length ? this.previousLines[i] : "";
-			const newLine = i < newLines.length ? newLines[i] : "";
+			const newLine = i < newLinesLength ? getNewLine(i) : "";
 
 			if (oldLine !== newLine) {
 				if (firstChanged === -1) {
@@ -379,15 +539,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				lastChanged = i;
 			}
 		}
-		const appendedLines = newLines.length > this.previousLines.length;
+		const appendedLines = newLinesLength > this.previousLines.length;
 		if (appendedLines) {
 			if (firstChanged === -1) {
 				firstChanged = this.previousLines.length;
 			}
-			lastChanged = newLines.length - 1;
+			lastChanged = newLinesLength - 1;
 		}
-		if (firstChanged !== -1) {
-			const expandedRange = this.expandChangedRangeForKittyImages(firstChanged, lastChanged, newLines);
+		if (firstChanged !== -1 && (this.previousHasKittySequence || hasKittySequence)) {
+			const expandedRange = this.expandChangedRangeForKittyImages(firstChanged, lastChanged, ensureNewLines());
 			firstChanged = expandedRange.firstChanged;
 			lastChanged = expandedRange.lastChanged;
 		}
@@ -395,20 +555,24 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		// No changes - but still need to update hardware cursor position if it moved
 		if (firstChanged === -1) {
-			this.positionHardwareCursor(cursorPos, newLines.length);
+			this.positionHardwareCursor(cursorPos, newLinesLength);
 			this.previousViewportTop = prevViewportTop;
 			this.previousHeight = height;
+			storeRawSnapshot();
+			this.previousShowHardwareCursor = this.getShowHardwareCursor();
 			return;
 		}
 
 		// All changes are in deleted lines (nothing to render, just clear)
-		if (firstChanged >= newLines.length) {
-			if (this.previousLines.length > newLines.length) {
+		if (firstChanged >= newLinesLength) {
+			if (this.previousLines.length > newLinesLength) {
 				const output = new BoundedTerminalWriter((data) => this.terminal.write(data));
 				output.append("\x1b[?2026h");
-				output.append(this.deleteChangedKittyImages(firstChanged, lastChanged));
+				if (this.previousHasKittySequence) {
+					output.append(this.deleteChangedKittyImages(firstChanged, lastChanged));
+				}
 				// Move to end of new content (clamp to 0 for empty content)
-				const targetRow = Math.max(0, newLines.length - 1);
+				const targetRow = Math.max(0, newLinesLength - 1);
 				if (targetRow < prevViewportTop) {
 					logRedraw(`deleted lines moved viewport up (${targetRow} < ${prevViewportTop})`);
 					fullRender(true);
@@ -419,13 +583,13 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				else if (lineDiff < 0) output.append(`\x1b[${-lineDiff}A`);
 				output.append("\r");
 				// Clear extra lines without scrolling
-				const extraLines = this.previousLines.length - newLines.length;
+				const extraLines = this.previousLines.length - newLinesLength;
 				if (extraLines > height) {
 					logRedraw(`extraLines > height (${extraLines} > ${height})`);
 					fullRender(true);
 					return;
 				}
-				const clearStartOffset = newLines.length === 0 ? 0 : 1;
+				const clearStartOffset = newLinesLength === 0 ? 0 : 1;
 				if (extraLines > 0 && clearStartOffset > 0) {
 					output.append(`\x1b[${clearStartOffset}B`);
 				}
@@ -442,9 +606,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				this.cursorRow = targetRow;
 				this.hardwareCursorRow = targetRow;
 			}
-			this.positionHardwareCursor(cursorPos, newLines.length);
-			this.previousLines = newLines;
-			this.previousKittyImageIds = this.collectKittyImageIds(newLines);
+			this.positionHardwareCursor(cursorPos, newLinesLength);
+			updatePreviousRenderSnapshot();
 			this.previousWidth = width;
 			this.previousHeight = height;
 			this.previousViewportTop = prevViewportTop;
@@ -463,7 +626,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// Keep updates wrapped in synchronized output while writing bounded chunks.
 		const output = new BoundedTerminalWriter((data) => this.terminal.write(data));
 		output.append("\x1b[?2026h"); // Begin synchronized output
-		output.append(this.deleteChangedKittyImages(firstChanged, lastChanged));
+		if (this.previousHasKittySequence) {
+			output.append(this.deleteChangedKittyImages(firstChanged, lastChanged));
+		}
 		const prevViewportBottom = prevViewportTop + height - 1;
 		const moveTargetRow = appendStart ? firstChanged - 1 : firstChanged;
 		if (moveTargetRow > prevViewportBottom) {
@@ -491,12 +656,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		// Only render changed lines (firstChanged to lastChanged), not all lines to end
 		// This reduces flicker when only a single line changes (e.g., spinner animation)
-		const renderEnd = Math.min(lastChanged, newLines.length - 1);
+		const renderEnd = Math.min(lastChanged, newLinesLength - 1);
 		for (let i = firstChanged; i <= renderEnd; i++) {
 			if (i > firstChanged) output.append("\r\n");
-			const line = newLines[i];
+			const line = getNewLine(i);
 			const isImage = isImageLine(line);
-			const imageReservedRows = isImage ? this.getKittyImageReservedRows(newLines, i, renderEnd) : 1;
+			const imageReservedRows = isImage ? this.getKittyImageReservedRows(ensureNewLines(), i, renderEnd) : 1;
 			if (imageReservedRows > 1) {
 				// Pre-clearing may scroll the screen when the image is appended at the bottom, like any appended line.
 				// Moving back up to the image's first row only fails when the image is taller than the screen.
@@ -520,6 +685,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			output.append("\x1b[2K"); // Clear current line
 			if (!isImage && visibleWidth(line) > width) {
 				// Log all lines to crash file for debugging
+				const newLines = ensureNewLines();
 				const crashLogPath = path.join(this.logDirectory ?? os.tmpdir(), "pi-tui-crash.log");
 				const crashData = [
 					`Crash at ${new Date().toISOString()}`,
@@ -559,15 +725,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		let finalCursorRow = renderEnd;
 
 		// If we had more lines before, clear them and move cursor back
-		if (this.previousLines.length > newLines.length) {
+		if (this.previousLines.length > newLinesLength) {
 			// Move to end of new content first if we stopped before it
-			if (renderEnd < newLines.length - 1) {
-				const moveDown = newLines.length - 1 - renderEnd;
+			if (renderEnd < newLinesLength - 1) {
+				const moveDown = newLinesLength - 1 - renderEnd;
 				output.append(`\x1b[${moveDown}B`);
-				finalCursorRow = newLines.length - 1;
+				finalCursorRow = newLinesLength - 1;
 			}
-			const extraLines = this.previousLines.length - newLines.length;
-			for (let i = newLines.length; i < this.previousLines.length; i++) {
+			const extraLines = this.previousLines.length - newLinesLength;
+			for (let i = newLinesLength; i < this.previousLines.length; i++) {
 				output.append("\r\n\x1b[2K");
 			}
 			// Move cursor back to end of new content
@@ -577,6 +743,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		output.append("\x1b[?2026l"); // End synchronized output
 
 		if (process.env.PI_TUI_DEBUG === "1") {
+			const newLines = ensureNewLines();
 			const debugDir = "/tmp/tui";
 			fs.mkdirSync(debugDir, { recursive: true });
 			const debugPath = path.join(debugDir, `render-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
@@ -610,17 +777,16 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// Track cursor position for next render
 		// cursorRow tracks end of content (for viewport calculation)
 		// hardwareCursorRow tracks actual terminal cursor position (for movement)
-		this.cursorRow = Math.max(0, newLines.length - 1);
+		this.cursorRow = Math.max(0, newLinesLength - 1);
 		this.hardwareCursorRow = finalCursorRow;
 		// Track terminal's working area (grows but doesn't shrink unless cleared)
-		this.maxLinesRendered = Math.max(this.maxLinesRendered, newLines.length);
+		this.maxLinesRendered = Math.max(this.maxLinesRendered, newLinesLength);
 		this.previousViewportTop = Math.max(prevViewportTop, finalCursorRow - height + 1);
 
 		// Position hardware cursor for IME
-		this.positionHardwareCursor(cursorPos, newLines.length);
+		this.positionHardwareCursor(cursorPos, newLinesLength);
 
-		this.previousLines = newLines;
-		this.previousKittyImageIds = this.collectKittyImageIds(newLines);
+		updatePreviousRenderSnapshot();
 		this.previousWidth = width;
 		this.previousHeight = height;
 	}

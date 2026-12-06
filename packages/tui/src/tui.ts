@@ -371,6 +371,29 @@ export interface ChildLines {
 	readonly children: readonly Component[];
 	readonly parts: readonly (readonly string[])[];
 	readonly lines: string[];
+	/** Leading line count guaranteed identical to `previousLinesRef` when produced incrementally. */
+	readonly unchangedPrefixLines?: number;
+	/** Previous `lines` array reference that `unchangedPrefixLines` compares against. */
+	readonly previousLinesRef?: readonly string[];
+}
+
+export interface ChildLinesPrefixMeta {
+	readonly unchangedPrefixLines: number;
+	readonly previousLinesRef: readonly string[];
+}
+
+/** Tracks immutable line arrays created by `renderChildLines` and optional incremental prefix reuse metadata. */
+const immutableChildLines = new WeakSet<readonly string[]>();
+const childLinesPrefixMeta = new WeakMap<readonly string[], ChildLinesPrefixMeta>();
+
+/** True when `lines` was produced by `renderChildLines` and is never mutated after return. */
+export function isImmutableChildLines(lines: readonly string[]): boolean {
+	return immutableChildLines.has(lines);
+}
+
+/** Returns prefix-reuse metadata for a `renderChildLines` output array, if any. */
+export function getChildLinesPrefixMeta(lines: readonly string[]): ChildLinesPrefixMeta | undefined {
+	return childLinesPrefixMeta.get(lines);
 }
 
 function sameLines(a: readonly string[], b: readonly string[]): boolean {
@@ -395,21 +418,87 @@ export function renderChildLines(
 	width: number,
 	previous: ChildLines | undefined,
 ): ChildLines {
-	const parts = children.map((child) => child.render(width));
-	if (
-		previous?.width === width &&
-		previous.children.length === children.length &&
-		children.every(
-			(child, index) => child === previous.children[index] && sameLines(parts[index]!, previous.parts[index]!),
-		)
-	) {
+	const count = children.length;
+	const parts = new Array<readonly string[]>(count);
+	const canComparePrev = previous !== undefined && previous.width === width;
+	const prevChildren = canComparePrev ? previous.children : undefined;
+	const prevParts = canComparePrev ? previous.parts : undefined;
+
+	let firstDiff = count;
+	let prefixLines = 0;
+	for (let index = 0; index < count; index++) {
+		const child = children[index]!;
+		const part = child.render(width);
+		parts[index] = part;
+		if (firstDiff === count && prevChildren && prevParts) {
+			if (index < prevChildren.length && child === prevChildren[index] && sameLines(part, prevParts[index]!)) {
+				prefixLines += part.length;
+			} else {
+				firstDiff = index;
+				// Cascade incremental prefix metadata through nested Containers.
+				if (index < prevChildren.length && child === prevChildren[index]) {
+					const nestedMeta = childLinesPrefixMeta.get(part);
+					if (nestedMeta && nestedMeta.previousLinesRef === prevParts[index]) {
+						prefixLines += nestedMeta.unchangedPrefixLines;
+					}
+				}
+			}
+		}
+	}
+
+	if (canComparePrev && firstDiff === count && previous.children.length === count) {
 		return previous;
 	}
-	const lines: string[] = [];
-	for (const part of parts) {
-		for (const line of part) lines.push(line);
+
+	// Single-child container wrapping another immutable ChildLines array: share without copying O(N) lines.
+	if (count === 1 && immutableChildLines.has(parts[0]!)) {
+		const sharedLines = parts[0] as string[];
+		const unchangedPrefixLines = canComparePrev && prefixLines > 0 ? prefixLines : undefined;
+		const previousLinesRef = unchangedPrefixLines !== undefined ? previous?.lines : undefined;
+		return {
+			width,
+			children: [...children],
+			parts,
+			lines: sharedLines,
+			unchangedPrefixLines,
+			previousLinesRef,
+		};
 	}
-	return { width, children: [...children], parts, lines };
+
+	// Multi-child prefix reuse: copy the unchanged prefix in one native slice instead of per-child loops.
+	let lines: string[];
+	if (canComparePrev && firstDiff > 0 && prefixLines > 0) {
+		lines = previous.lines.slice(0, prefixLines);
+		for (let index = firstDiff; index < count; index++) {
+			const part = parts[index]!;
+			for (let j = 0; j < part.length; j++) {
+				lines.push(part[j]!);
+			}
+		}
+	} else {
+		lines = [];
+		for (let index = 0; index < count; index++) {
+			const part = parts[index]!;
+			for (let j = 0; j < part.length; j++) {
+				lines.push(part[j]!);
+			}
+		}
+	}
+
+	immutableChildLines.add(lines);
+	const unchangedPrefixLines = canComparePrev && prefixLines > 0 ? prefixLines : undefined;
+	const previousLinesRef = unchangedPrefixLines !== undefined ? previous?.lines : undefined;
+	if (unchangedPrefixLines !== undefined && previousLinesRef !== undefined) {
+		childLinesPrefixMeta.set(lines, { unchangedPrefixLines, previousLinesRef });
+	}
+	return {
+		width,
+		children: [...children],
+		parts,
+		lines,
+		unchangedPrefixLines,
+		previousLinesRef,
+	};
 }
 
 /** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
@@ -1580,14 +1669,16 @@ export abstract class TuiBase extends Container implements TUI {
 		return result;
 	}
 
+	protected applyLineReset(line: string): string {
+		if (isImageLine(line)) return line;
+		// Cursor markers are internal render metadata and must never reach terminal output.
+		const cleaned = line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, "") : line;
+		return normalizeTerminalOutput(cleaned) + SEGMENT_RESET;
+	}
+
 	protected applyLineResets(lines: string[]): string[] {
-		const reset = SEGMENT_RESET;
 		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i];
-			if (!isImageLine(line)) {
-				// Cursor markers are internal render metadata and must never reach terminal output.
-				lines[i] = normalizeTerminalOutput(line.replaceAll(CURSOR_MARKER, "")) + reset;
-			}
+			lines[i] = this.applyLineReset(lines[i]);
 		}
 		return lines;
 	}
@@ -1631,17 +1722,19 @@ export abstract class TuiBase extends Container implements TUI {
 		return null;
 	}
 
+	protected resolveFakeCursorLine(line: string): string {
+		if (!line.includes(FAKE_CURSOR_START)) return line;
+		const resolved = this.showHardwareCursor ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2") : line;
+		return resolved.replaceAll(FAKE_CURSOR_START, "\x1b[7m").replaceAll(FAKE_CURSOR_END, "\x1b[27m");
+	}
+
 	/**
 	 * Resolve fake cursor markers to reverse video. When the hardware cursor is shown, a fake cursor
 	 * directly after CURSOR_MARKER is dropped because the terminal cursor is drawn there. Fake cursors
 	 * of components without focus have no CURSOR_MARKER and stay visible.
 	 */
 	protected resolveFakeCursors(lines: readonly string[]): string[] {
-		return lines.map((line) => {
-			if (!line.includes(FAKE_CURSOR_START)) return line;
-			const resolved = this.showHardwareCursor ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2") : line;
-			return resolved.replaceAll(FAKE_CURSOR_START, "\x1b[7m").replaceAll(FAKE_CURSOR_END, "\x1b[27m");
-		});
+		return lines.map((line) => this.resolveFakeCursorLine(line));
 	}
 
 	/**
