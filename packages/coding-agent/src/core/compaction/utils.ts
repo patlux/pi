@@ -45,30 +45,45 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOp
 	}
 }
 
+const MAX_TRACKED_READ_FILES = 200;
+const MAX_TRACKED_MODIFIED_FILES = 200;
+
+function touchFileOp(set: Set<string>, path: string): void {
+	set.delete(path);
+	set.add(path);
+}
+
 function addFileOp(toolName: string, args: Record<string, unknown> | undefined, fileOps: FileOperations): void {
 	const path = typeof args?.path === "string" ? args.path : undefined;
 	if (!path) return;
 	switch (toolName) {
 		case "read":
-			fileOps.read.add(path);
+			touchFileOp(fileOps.read, path);
 			break;
 		case "write":
-			fileOps.written.add(path);
+			touchFileOp(fileOps.written, path);
 			break;
 		case "edit":
-			fileOps.edited.add(path);
+			touchFileOp(fileOps.edited, path);
 			break;
 	}
 }
 
 /**
  * Compute final file lists from file operations.
- * Returns readFiles (files only read, not modified) and modifiedFiles.
+ * Returns readFiles (files only read, not modified) and modifiedFiles,
+ * bounded to the most recently touched entries so repeated compactions do not grow without limit.
  */
 export function computeFileLists(fileOps: FileOperations): { readFiles: string[]; modifiedFiles: string[] } {
 	const modified = new Set([...fileOps.edited, ...fileOps.written]);
-	const readOnly = [...fileOps.read].filter((f) => !modified.has(f)).sort();
-	const modifiedFiles = [...modified].sort();
+	const readOnlyAll = [...fileOps.read].filter((f) => !modified.has(f));
+	const modifiedAll = [...modified];
+	const readOnly =
+		readOnlyAll.length > MAX_TRACKED_READ_FILES ? readOnlyAll.slice(-MAX_TRACKED_READ_FILES) : readOnlyAll;
+	const modifiedFiles =
+		modifiedAll.length > MAX_TRACKED_MODIFIED_FILES ? modifiedAll.slice(-MAX_TRACKED_MODIFIED_FILES) : modifiedAll;
+	readOnly.sort();
+	modifiedFiles.sort();
 	return { readFiles: readOnly, modifiedFiles };
 }
 
