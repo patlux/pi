@@ -1,5 +1,5 @@
 {
-  description = "Pi coding agent";
+  description = "Pi coding agent (performance fork)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

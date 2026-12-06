@@ -164,8 +164,8 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = packageJson.description;
-    homepage = "https://pi.dev";
+    description = "Performance-focused fork of the Pi coding agent CLI";
+    homepage = "https://github.com/patlux/pi";
     license = lib.licenses.mit;
     mainProgram = "pi";
     platforms = [
