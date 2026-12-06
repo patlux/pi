@@ -251,6 +251,12 @@ function isExpandable(obj: unknown): obj is Expandable {
 	return typeof obj === "object" && obj !== null && "setExpanded" in obj && typeof obj.setExpanded === "function";
 }
 
+function releaseTransientMemory(): void {
+	clearImageCache();
+	const runtime = globalThis as { Bun?: { gc?: (sync?: boolean) => void } };
+	runtime.Bun?.gc?.(false);
+}
+
 class ExpandableText extends ThemedText implements Expandable {
 	private readonly state: { expanded: boolean };
 
@@ -2442,12 +2448,6 @@ export class InteractiveMode {
 		return true;
 	}
 
-	private releaseTransientMemory(): void {
-		clearImageCache();
-		const runtime = globalThis as { Bun?: { gc?: (sync?: boolean) => void } };
-		runtime.Bun?.gc?.(false);
-	}
-
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
 		this.chatContainer.clear();
@@ -2457,7 +2457,7 @@ export class InteractiveMode {
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
-		this.releaseTransientMemory();
+		releaseTransientMemory();
 		this.renderInitialMessages();
 	}
 
@@ -4000,7 +4000,7 @@ export class InteractiveMode {
 						throw new Error("Completed compaction is missing from the session context");
 					}
 					this.chatContainer.clear();
-					this.releaseTransientMemory();
+					releaseTransientMemory();
 					// The latest compaction is prepended for model context; append it below at its chronological position.
 					this.renderSessionEntries(entries.slice(1));
 					this.addMessageToChat(
