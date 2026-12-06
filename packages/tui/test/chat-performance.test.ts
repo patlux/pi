@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { clearImageCache, Image, setImageTranscoder } from "../src/components/image.ts";
+import { Markdown } from "../src/components/markdown.ts";
+import { Spacer } from "../src/components/spacer.ts";
+import { Text } from "../src/components/text.ts";
+import { resetCapabilitiesCache, setCapabilities, setCellDimensions } from "../src/terminal-image.ts";
+import { Container, getChildLinesPrefixMeta, isImmutableChildLines } from "../src/tui.ts";
+import { TuiMainScreen } from "../src/tui-main-screen.ts";
+import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
+import { VirtualTerminal } from "./virtual-terminal.ts";
+
+const plainTheme = {
+	heading: (s: string) => s,
+	link: (s: string) => s,
+	linkUrl: (s: string) => s,
+	code: (s: string) => s,
+	codeBlock: (s: string) => s,
+	codeBlockBorder: (s: string) => s,
+	quote: (s: string) => s,
+	quoteBorder: (s: string) => s,
+	hr: (s: string) => s,
+	listBullet: (s: string) => s,
+	bold: (s: string) => s,
+	italic: (s: string) => s,
+	strikethrough: (s: string) => s,
+	underline: (s: string) => s,
+};
+
+/** The component lines of the frame a TuiMainScreen rendered last (a private field). */
+function previousRawLinesOf(tui: TuiMainScreen): readonly string[] {
+	const lines: unknown = Reflect.get(tui, "previousRawLines");
+	assert.ok(Array.isArray(lines));
+	return lines;
+}
+
+/** How many leading rows the next frame of a TuiMainScreen takes from the last one without comparing them. */
+function sharedRowsOfNextFrame(tui: TuiMainScreen, width: number, height: number): number {
+	const prepareFrame: unknown = Reflect.get(tui, "prepareFrame");
+	assert.ok(typeof prepareFrame === "function");
+	const frame: unknown = Reflect.apply(prepareFrame, tui, [width, height]);
+	assert.ok(typeof frame === "object" && frame !== null);
+	const sharedRows: unknown = Reflect.get(frame, "sharedRows");
+	assert.ok(typeof sharedRows === "number");
+	return sharedRows;
+}
+
+describe("TUI chat performance", () => {
+	it("Markdown.setText keeps cached line array identity when text is unchanged", () => {
+		const md = new Markdown("Hello **world**", 1, 0, plainTheme);
+		const first = md.render(80);
+		md.setText("Hello **world**");
+		const second = md.render(80);
+		assert.strictEqual(second, first);
+
+		md.setText("Hello **updated**");
+		const third = md.render(80);
+		assert.notStrictEqual(third, first);
+	});
+
+	it("Markdown.setText still invalidates when a transform option is configured", () => {
+		let suffix = " (streaming)";
+		const md = new Markdown("Hello", 0, 0, plainTheme, undefined, {
+			transform: (text) => text + suffix,
+		});
+		assert.ok(md.render(80).join("\n").includes("Hello (streaming)"));
+		suffix = " (final)";
+		md.setText("Hello");
+		assert.ok(md.render(80).join("\n").includes("Hello (final)"));
+	});
+
+	it("visibleWidth still measures emoji accurately with lazy RGI emoji regex", () => {
+		assert.strictEqual(visibleWidth("Hello"), 5);
+		assert.strictEqual(visibleWidth("🚀"), 2);
+		assert.strictEqual(visibleWidth("👨‍👩‍👧‍👦"), 2);
+	});
+
+	it("TuiMainScreen reuses unchanged scrollback lines across differential frames", async () => {
+		const term = new VirtualTerminal(80, 10);
+		const tui = new TuiMainScreen(term);
+		const scrollback = new Text(Array.from({ length: 40 }, (_, i) => `scrollback line ${i}`).join("\n"), 0, 0);
+		const tail = new Text("frame 0", 0, 0);
+		tui.addChild(scrollback);
+		tui.addChild(tail);
+
+		tui.start();
+		await term.waitForRender();
+		assert.strictEqual(tui.fullRedraws, 1);
+
+		const previousLinesBefore = (tui as unknown as { previousLines: string[] }).previousLines;
+		const line0Before = previousLinesBefore[0];
+
+		tail.setText("frame 1");
+		tui.requestRender();
+		await term.waitForRender();
+
+		assert.strictEqual(tui.fullRedraws, 1);
+		const previousLinesAfter = (tui as unknown as { previousLines: string[] }).previousLines;
+		assert.strictEqual(previousLinesAfter[0], line0Before);
+		assert.ok(term.getViewport().join("\n").includes("frame 1"));
+		tui.stop();
+	});
+
+	it("Spacer caches rendered line array identity until invalidated or resized", () => {
+		const spacer = new Spacer(2);
+		const first = spacer.render(80);
+		assert.deepStrictEqual(first, ["", ""]);
+		assert.strictEqual(spacer.render(80), first);
+		assert.strictEqual(spacer.render(120), first);
+
+		spacer.setLines(2);
+		assert.strictEqual(spacer.render(80), first);
+
+		spacer.setLines(3);
+		const resized = spacer.render(80);
+		assert.deepStrictEqual(resized, ["", "", ""]);
+		assert.notStrictEqual(resized, first);
+		assert.strictEqual(spacer.render(80), resized);
+
+		spacer.invalidate();
+		const afterInvalidate = spacer.render(80);
+		assert.notStrictEqual(afterInvalidate, resized);
+		assert.deepStrictEqual(afterInvalidate, ["", "", ""]);
+	});
+
+	describe("Image cache clearing and byte bounds", () => {
+		const pngHeader = Buffer.alloc(24);
+		pngHeader.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+		pngHeader.writeUInt32BE(20, 16);
+		pngHeader.writeUInt32BE(20, 20);
+		const smallPng = pngHeader.toString("base64");
+
+		beforeEach(() => {
+			setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+			setCellDimensions({ widthPx: 10, heightPx: 10 });
+		});
+
+		afterEach(() => {
+			setImageTranscoder(undefined);
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		});
+
+		it("clearImageCache evicts cached transcoded PNGs", () => {
+			let calls = 0;
+			setImageTranscoder(() => {
+				calls += 1;
+				return smallPng;
+			});
+
+			new Image("source-jpeg-a", "image/jpeg", { fallbackColor: (s) => s }).render(80);
+			new Image("source-jpeg-a", "image/jpeg", { fallbackColor: (s) => s }).render(80);
+			assert.strictEqual(calls, 1);
+
+			clearImageCache();
+			new Image("source-jpeg-a", "image/jpeg", { fallbackColor: (s) => s }).render(80);
+			assert.strictEqual(calls, 2);
+		});
+
+		it("evicts oldest cache entries when total cached PNG bytes exceed the budget", () => {
+			const bigPng = `${smallPng}${"A".repeat(9 * 1024 * 1024)}`;
+			const seen: string[] = [];
+			setImageTranscoder((data) => {
+				seen.push(data);
+				return bigPng;
+			});
+
+			new Image("img-1", "image/jpeg", { fallbackColor: (s) => s }).render(80);
+			new Image("img-2", "image/jpeg", { fallbackColor: (s) => s }).render(80);
+			// img-1 + img-2 (~18 MiB) exceeds the 16 MiB cap, so img-1 was evicted.
+			new Image("img-1", "image/jpeg", { fallbackColor: (s) => s }).render(80);
+			assert.strictEqual(seen.filter((s) => s === "img-1").length, 2);
+		});
+	});
+
+	it("Container cascades unchangedPrefixLines metadata across nested containers and TuiMainScreen diffs only past the shared prefix", async () => {
+		const term = new VirtualTerminal(80, 10);
+		const tui = new TuiMainScreen(term);
+		const chat = new Container();
+		for (let i = 0; i < 30; i++) {
+			chat.addChild(new Text(`history row ${i}`, 0, 0));
+		}
+		const live = new Text("streaming v1", 0, 0);
+		chat.addChild(live);
+		tui.addChild(chat);
+
+		tui.start();
+		await term.waitForRender();
+		const firstRaw = previousRawLinesOf(tui);
+		assert.ok(isImmutableChildLines(firstRaw));
+
+		live.setText("streaming v2\nsecond line");
+		tui.requestRender();
+		await term.waitForRender();
+
+		const secondRaw = previousRawLinesOf(tui);
+		const meta = getChildLinesPrefixMeta(secondRaw);
+		assert.strictEqual(meta?.previousLinesRef, firstRaw);
+		assert.strictEqual(meta?.unchangedPrefixLines, 30);
+		assert.strictEqual(tui.fullRedraws, 1);
+		assert.ok(term.getViewport().join("\n").includes("second line"));
+
+		// 32 lines on a 10-row screen leave 22 rows above it. The next frame shares its first 30 lines with this
+		// one, so it takes those 22 rows from it and starts its diff below them.
+		live.setText("streaming v3\nsecond line");
+		assert.strictEqual(sharedRowsOfNextFrame(tui, 80, 10), 22);
+		// Without a change the components return last frame's array: every row above the screen is shared.
+		tui.requestRender();
+		await term.waitForRender();
+		assert.strictEqual(sharedRowsOfNextFrame(tui, 80, 10), 22);
+		assert.strictEqual(tui.fullRedraws, 1);
+		assert.ok(term.getViewport().join("\n").includes("streaming v3"));
+		tui.stop();
+	});
+
+	it("Markdown incremental sealed-prefix lexing matches fresh lexing across streaming edge cases", () => {
+		const docs = [
+			"Intro with [ref][1].\n\n## Middle\n\nBody text.\n\n[1]: https://example.com\n",
+			"## Head\n\n- item 1\n- item 2\n\n- item 3\n\nAfter.\n",
+			"Intro.\n\n````md\n```ts\nconst a = 1;\n```\n````\n\nAfter.\n",
+			"Para 1.\n\n<!-- hidden\ncomment -->\n\nPara 2.\n",
+			"Before.\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\nAfter.\n",
+			// An unclosed inline tag changes how later blocks lex, so no prefix may be sealed while one is open.
+			"A <a href=x>open\n\nwww.example.com\n\n</a> www.example.org\n\nB <pre>raw\n\n*not em*\n\n</pre> *em*\n\nEnd.\n",
+		];
+		for (const doc of docs) {
+			const incremental = new Markdown("", 1, 0, plainTheme);
+			for (let i = 1; i <= doc.length; i += 2) {
+				const slice = doc.slice(0, i);
+				incremental.setText(slice);
+				assert.deepStrictEqual(incremental.render(80), new Markdown(slice, 1, 0, plainTheme).render(80));
+			}
+			incremental.setText(doc);
+			assert.deepStrictEqual(incremental.render(80), new Markdown(doc, 1, 0, plainTheme).render(80));
+		}
+	});
+
+	it("utils fast paths preserve exact ANSI, tab, umlaut, emoji, and combining-mark semantics", () => {
+		const styled = "\x1b[38;2;130;170;255mexport\x1b[0m \x1b[2mäöüß•\x1b[0m\t🚀";
+		assert.strictEqual(visibleWidth(styled), 17);
+		assert.strictEqual(visibleWidth("a\u0301b"), 2);
+		assert.strictEqual(truncateToWidth("\x1b[31mabcdef\x1b[32mghij\x1b[0m", 7), "\x1b[31mabcd\x1b[0m...\x1b[0m");
+		assert.strictEqual(truncateToWidth("abcdefg\u0301hij", 8), "abcde\x1b[0m...\x1b[0m");
+		assert.strictEqual(sliceByColumn("\x1b[31mab\x1b[32mcd\x1b[0m", 1, 2), "\x1b[31mb\x1b[32mc");
+		assert.strictEqual(sliceByColumn("a\x1b[32m中b", 2, 2, true), "\x1b[32mb");
+		assert.deepStrictEqual(wrapTextWithAnsi("one two three four five", 9), ["one two", "three", "four five"]);
+	});
+});

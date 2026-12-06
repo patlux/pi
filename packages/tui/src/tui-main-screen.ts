@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deleteKittyImage, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
-import { SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { getChildLinesPrefixMeta, SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
@@ -123,6 +123,8 @@ interface PreparedFrame {
 	lines: string[];
 	/** Rows below this index were made from their component line alone; prepareFrame() may reuse them. */
 	pureRows: number;
+	/** Rows below this index hold last frame's line objects, so the diff starts here. */
+	sharedRows: number;
 	/** Rows whose line may hold a Kitty image. */
 	kittyRows: Set<number>;
 	cursorPos: { row: number; col: number } | null;
@@ -213,6 +215,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 * same object as last frame takes last frame's result. A frame of a long transcript then does real
 	 * work only for changed lines and the bottom screen, and the diff compares the reused rows by identity.
 	 *
+	 * renderChildLines() records how many leading lines a frame shares with the frame before it. Those
+	 * rows are taken from last frame in one copy and left out of the diff, so a frame of a long
+	 * transcript compares only the rows from the first changed component on.
+	 *
 	 * The SEGMENT_RESET ending each text line is written with it, not stored: most lines then need
 	 * no change and are kept as the components' own strings instead of a second copy.
 	 */
@@ -220,9 +226,19 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const rawLines = this.render(width);
 		let pureRows = Math.max(0, rawLines.length - height);
 		const reuseEnd = Math.min(this.previousPureRows, pureRows);
-		let lines = new Array<string>(rawLines.length);
+		let sharedRows = Math.min(reuseEnd, this.sharedRawPrefix(rawLines));
+		let lines: string[];
 		const kittyRows = new Set<number>();
-		for (let i = 0; i < rawLines.length; i++) {
+		if (sharedRows > 0) {
+			lines = this.previousLines.slice(0, sharedRows);
+			lines.length = rawLines.length;
+			for (const row of this.previousKittyRows) {
+				if (row < sharedRows) kittyRows.add(row);
+			}
+		} else {
+			lines = new Array<string>(rawLines.length);
+		}
+		for (let i = sharedRows; i < rawLines.length; i++) {
 			const raw = rawLines[i]!;
 			if (i < reuseEnd && raw === this.previousRawLines[i]) {
 				lines[i] = this.previousLines[i]!;
@@ -247,13 +263,26 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				}
 			}
 			lines = composited;
+			// Overlays may change any row: diff the whole frame.
+			sharedRows = 0;
 		}
 
 		// Extract cursor position before preparing the lines, which drops the markers
 		const cursorPos = this.extractCursorPosition(lines, height);
 
 		for (let i = pureRows; i < lines.length; i++) lines[i] = this.prepareLine(lines[i]!, i, kittyRows);
-		return { rawLines, lines, pureRows, kittyRows, cursorPos };
+		return { rawLines, lines, pureRows, sharedRows, kittyRows, cursorPos };
+	}
+
+	/**
+	 * Count the leading lines of `rawLines` known to be the same string objects as last frame's,
+	 * without comparing them: all of them when the components returned last frame's array, else the
+	 * prefix renderChildLines() copied from it.
+	 */
+	private sharedRawPrefix(rawLines: readonly string[]): number {
+		if (rawLines === this.previousRawLines) return rawLines.length;
+		const meta = getChildLinesPrefixMeta(rawLines);
+		return meta?.previousLinesRef === this.previousRawLines ? meta.unchangedPrefixLines : 0;
 	}
 
 	/** Prepare one line and note its row in `kittyRows` if it may hold a Kitty image. */
@@ -453,11 +482,11 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return;
 		}
 
-		// Find first and last changed lines
+		// Find first and last changed lines. Rows below frame.sharedRows are last frame's line objects.
 		let firstChanged = -1;
 		let lastChanged = -1;
 		const maxLines = Math.max(newLines.length, this.previousLines.length);
-		for (let i = 0; i < maxLines; i++) {
+		for (let i = frame.sharedRows; i < maxLines; i++) {
 			// A missing row differs from every line, also from an empty one, so added and removed rows count as changed.
 			const oldLine = i < this.previousLines.length ? this.previousLines[i] : undefined;
 			const newLine = i < newLines.length ? newLines[i] : undefined;

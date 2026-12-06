@@ -42,6 +42,7 @@ export { CancellableLoader } from "./components/cancellable-loader.ts";
 export { Editor, type EditorOptions, type EditorTheme } from "./components/editor.ts";
 export { HStack } from "./components/h-stack.ts";
 export {
+	clearImageCache,
 	Image,
 	type ImageOptions,
 	type ImageTheme,

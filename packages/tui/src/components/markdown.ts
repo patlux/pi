@@ -250,6 +250,11 @@ interface LexResult {
 	tokens: TokensList;
 	/** Top-level blocks by source; undefined when the source defines reference links. */
 	reusable: Map<string, Token> | undefined;
+	/**
+	 * How many leading top-level blocks each leave no inline state open. A lex of only the text after one of them
+	 * starts in the state this lex had there.
+	 */
+	clearBlocks: number;
 }
 
 /**
@@ -273,6 +278,7 @@ function lexReusingInline(source: string, previous: ReadonlyMap<string, Token> |
 	const queue = lexer.inlineQueue;
 	const inlineStateClear = () => !lexer.state.inLink && !lexer.state.inRawBlock;
 	let next = 0;
+	let clearBlocks = 0;
 	for (let i = 0; i < tokens.length; i++) {
 		// A block's queue entries are contiguous and fill token arrays inside the block.
 		const arrays = new Set<Token[]>();
@@ -289,10 +295,13 @@ function lexReusingInline(source: string, previous: ReadonlyMap<string, Token> |
 		}
 		next = end;
 		if (reusable && clearBefore && !isLast && inlineStateClear()) reusable.set(tokens[i].raw, tokens[i]);
+		if (clearBlocks === i && inlineStateClear()) clearBlocks = i + 1;
 	}
-	// Entries in a token shape collectTokenArrays does not know: lex them as lex() would.
+	// Entries in a token shape collectTokenArrays does not know: lex them as lex() would. The state their blocks
+	// leave open was not seen above.
+	if (next < queue.length) clearBlocks = 0;
 	for (; next < queue.length; next++) lexer.inlineTokens(queue[next].src, queue[next].tokens);
-	return { tokens, reusable };
+	return { tokens, reusable, clearBlocks };
 }
 
 /** Add every token array inside block `token` (its children, list items', table cells') to `into`. */
@@ -389,6 +398,87 @@ interface RenderedBlock {
 	highlightedCode: Map<string, string[]>;
 }
 
+const OPENING_FENCE_REGEX = /^ {0,3}(`{3,}|~{3,})/;
+
+function isClosedFencedCodeToken(token: Tokens.Code): boolean {
+	if (token.codeBlockStyle === "indented") return false;
+	const openMatch = OPENING_FENCE_REGEX.exec(token.raw);
+	if (!openMatch) return false;
+	const fence = openMatch[1];
+	const lastNewline = token.raw.lastIndexOf("\n");
+	if (lastNewline === -1) return false;
+	const lastLine = token.raw.slice(lastNewline + 1).trim();
+	if (lastLine.length < fence.length) return false;
+	const ch = fence[0];
+	for (let i = 0; i < lastLine.length; i++) {
+		if (lastLine[i] !== ch) return false;
+	}
+	return true;
+}
+
+function isSafePrefixAnchorToken(token: Token): boolean {
+	switch (token.type) {
+		case "heading":
+		case "hr":
+		case "paragraph":
+		case "table":
+			return true;
+		case "code":
+			return isClosedFencedCodeToken(token as Tokens.Code);
+		default:
+			return false;
+	}
+}
+
+/**
+ * Compute the longest mathematically sealed top-level token prefix that cannot change
+ * when additional Markdown text (without reference link definitions or leading HTML comments)
+ * is appended during streaming. The prefix ends within the first `clearBlocks` tokens: the text
+ * after it is lexed on its own, which gives the tokens of a whole lex only when the prefix leaves
+ * no inline state open (an unclosed `<a>` or `<pre>` tag; see lexReusingInline).
+ */
+function computeSealedLexPrefix(
+	source: string,
+	tokens: TokensList,
+	clearBlocks: number,
+): { prefixRaw: string; prefixTokens: Token[] } | undefined {
+	if (tokens.length < 3 || source.includes("\r") || Object.keys(tokens.links).length > 0) {
+		return undefined;
+	}
+	// Only split right after a blank-line `space` token that separates a non-continuable
+	// completed block (heading, hr, paragraph, table, closed fenced code) from a following
+	// non-space block. Never split across or after an HTML/def token.
+	let safeSplit = 0;
+	for (let i = 0; i < tokens.length - 1; i++) {
+		const token = tokens[i];
+		if (token.type === "html" || token.type === "def") {
+			return undefined;
+		}
+		if (
+			token.type === "space" &&
+			i > 0 &&
+			i < clearBlocks &&
+			token.raw.includes("\n\n") &&
+			isSafePrefixAnchorToken(tokens[i - 1]) &&
+			tokens[i + 1].type !== "space" &&
+			tokens[i + 1].type !== "html" &&
+			tokens[i + 1].type !== "def"
+		) {
+			safeSplit = i + 1;
+		}
+	}
+	if (safeSplit === 0) return undefined;
+
+	let prefixRaw = "";
+	for (let i = 0; i < safeSplit; i++) {
+		prefixRaw += tokens[i].raw;
+	}
+	if (prefixRaw.length === 0 || !source.startsWith(prefixRaw)) {
+		return undefined;
+	}
+	return { prefixRaw, prefixTokens: tokens.slice(0, safeSplit) };
+}
+
 export class Markdown implements Component {
 	private text: string;
 	private paddingX: number; // Left/right padding
@@ -405,7 +495,11 @@ export class Markdown implements Component {
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
-	private cachedTokens?: WeakRef<{ source: string; tokens: TokensList }>;
+	private cachedTokens?: WeakRef<{
+		source: string;
+		tokens: TokensList;
+		sealedPrefix?: { prefixRaw: string; prefixTokens: Token[] };
+	}>;
 	// The last lex's top-level blocks by source, so the next lex runs the inline pass only for changed blocks (see
 	// lexReusingInline). Held weakly like the tokens, which hold the same blocks.
 	private lexedBlocks?: WeakRef<Map<string, Token>>;
@@ -434,6 +528,7 @@ export class Markdown implements Component {
 	}
 
 	setText(text: string): void {
+		if (text === this.text && !this.options.transform) return;
 		this.text = text;
 		this.clearRenderCache();
 	}
@@ -475,16 +570,57 @@ export class Markdown implements Component {
 		// Replace tabs with 3 spaces for consistent rendering
 		const normalizedText = text.replace(/\t/g, "   ");
 
-		// Parse markdown to HTML-like tokens
+		// Parse markdown to HTML-like tokens, reusing any sealed completed prefix while streaming.
 		const cached = this.cachedTokens?.deref();
 		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
 		if (!tokens) {
-			const lexed = lexReusingInline(normalizedText, this.lexedBlocks?.deref());
-			tokens = lexed.tokens;
-			this.lexedBlocks = lexed.reusable && new WeakRef(lexed.reusable);
-			trimPartialClosingFences(tokens);
-			removeHtmlCommentBlocks(tokens);
-			this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
+			// Blocks before a sealed prefix's end cannot change while text is appended: lex only the text after it.
+			// Either lex takes the inline tokens of its unchanged blocks from the last one (see lexReusingInline).
+			const previousBlocks = this.lexedBlocks?.deref();
+			let sealedPrefix: { prefixRaw: string; prefixTokens: Token[] } | undefined;
+			const prevSealed = cached?.sealedPrefix;
+			if (
+				prevSealed &&
+				!normalizedText.includes("\r") &&
+				normalizedText.length > prevSealed.prefixRaw.length &&
+				normalizedText.startsWith(prevSealed.prefixRaw)
+			) {
+				const suffix = normalizedText.slice(prevSealed.prefixRaw.length);
+				const lexed = lexReusingInline(suffix, previousBlocks);
+				const suffixTokens = lexed.tokens;
+				if (
+					Object.keys(suffixTokens.links).length === 0 &&
+					suffixTokens[0]?.type !== "space" &&
+					suffixTokens[0]?.type !== "html" &&
+					suffixTokens[0]?.type !== "def"
+				) {
+					this.lexedBlocks = lexed.reusable && new WeakRef(lexed.reusable);
+					const suffixSealed = computeSealedLexPrefix(suffix, suffixTokens, lexed.clearBlocks);
+					trimPartialClosingFences(suffixTokens);
+					removeHtmlCommentBlocks(suffixTokens);
+					const combined = Object.assign([...prevSealed.prefixTokens, ...suffixTokens], {
+						links: suffixTokens.links,
+					}) as TokensList;
+					tokens = combined;
+					if (suffixSealed) {
+						sealedPrefix = {
+							prefixRaw: prevSealed.prefixRaw + suffixSealed.prefixRaw,
+							prefixTokens: [...prevSealed.prefixTokens, ...suffixSealed.prefixTokens],
+						};
+					} else {
+						sealedPrefix = prevSealed;
+					}
+				}
+			}
+			if (!tokens) {
+				const lexed = lexReusingInline(normalizedText, previousBlocks);
+				tokens = lexed.tokens;
+				this.lexedBlocks = lexed.reusable && new WeakRef(lexed.reusable);
+				sealedPrefix = computeSealedLexPrefix(normalizedText, tokens, lexed.clearBlocks);
+				trimPartialClosingFences(tokens);
+				removeHtmlCommentBlocks(tokens);
+			}
+			this.cachedTokens = new WeakRef({ source: normalizedText, tokens, sealedPrefix });
 		}
 
 		// A reference link resolves through a definition anywhere in the text, so blocks with the same source can render

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	allocateImageId,
 	getCapabilities,
@@ -17,9 +18,29 @@ import { truncateToWidth } from "../utils.ts";
  */
 export type ImageTranscoder = (base64Data: string, mimeType: string) => string | null;
 
+const MAX_PNG_CACHE_ENTRIES = 16;
+const MAX_PNG_CACHE_BYTES = 16 * 1024 * 1024;
+
+interface PngCacheEntry {
+	png: string | null;
+	bytes: number;
+}
+
 let imageTranscoder: ImageTranscoder | undefined;
-// Backstop for callers that recreate Image instances. Keyed by source data, least recently used first.
-const pngCache = new Map<string, string | null>();
+// Backstop for callers that recreate Image instances. Keyed by content digest so huge
+// source base64 strings are not pinned in map keys; bounded by both count and total bytes.
+const pngCache = new Map<string, PngCacheEntry>();
+let pngCacheBytes = 0;
+
+function pngCacheKey(base64Data: string, mimeType: string): string {
+	return `${mimeType}:${base64Data.length}:${createHash("sha256").update(base64Data).digest("hex")}`;
+}
+
+/** Clear cached transcoded PNG payloads (for example after compaction or session switch). */
+export function clearImageCache(): void {
+	pngCache.clear();
+	pngCacheBytes = 0;
+}
 
 /**
  * Register the converter used for non-PNG images on Kitty-protocol terminals, which only accept PNG.
@@ -27,16 +48,30 @@ const pngCache = new Map<string, string | null>();
  */
 export function setImageTranscoder(transcoder: ImageTranscoder | undefined): void {
 	imageTranscoder = transcoder;
-	pngCache.clear();
+	clearImageCache();
 }
 
 function toPng(base64Data: string, mimeType: string): string | null {
 	if (!imageTranscoder) return null;
-	const cached = pngCache.get(base64Data);
-	const png = cached === undefined ? imageTranscoder(base64Data, mimeType) : cached;
-	pngCache.delete(base64Data);
-	pngCache.set(base64Data, png);
-	if (pngCache.size > 32) pngCache.delete(pngCache.keys().next().value!);
+	const key = pngCacheKey(base64Data, mimeType);
+	const cached = pngCache.get(key);
+	if (cached !== undefined) {
+		pngCache.delete(key);
+		pngCache.set(key, cached);
+		return cached.png;
+	}
+	const png = imageTranscoder(base64Data, mimeType);
+	const bytes = png ? png.length : 0;
+	if (bytes > MAX_PNG_CACHE_BYTES) return png;
+	pngCache.set(key, { png, bytes });
+	pngCacheBytes += bytes;
+	while (pngCache.size > MAX_PNG_CACHE_ENTRIES || pngCacheBytes > MAX_PNG_CACHE_BYTES) {
+		const oldestKey = pngCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		const oldest = pngCache.get(oldestKey);
+		pngCache.delete(oldestKey);
+		if (oldest) pngCacheBytes = Math.max(0, pngCacheBytes - oldest.bytes);
+	}
 	return png;
 }
 
