@@ -55,10 +55,9 @@ function parseArgs(argv) {
 	return opts;
 }
 
-function generateGiantSession(filePath, targetMb) {
+function generateGiantSession(filePath, targetMb, cwd) {
 	const rng = createRng(0x5049_1800);
 	const targetBytes = Math.round(targetMb * 1024 * 1024);
-	const cwd = "/workspace/synthetic-project";
 	const baseTs = 1_760_000_000_000;
 	const lines = [];
 	let approxBytes = 0;
@@ -295,11 +294,10 @@ function generateGiantSession(filePath, targetMb) {
 	return { entries: lines.length - 1, bytes };
 }
 
-function generateResumeDir(dirPath, count) {
+function generateResumeDir(dirPath, count, cwd) {
 	rmSync(dirPath, { recursive: true, force: true });
 	mkdirSync(dirPath, { recursive: true });
 	const rng = createRng(0x5049_2026);
-	const cwd = "/workspace/synthetic-project";
 	const imgChunk = makeBase64Blob(rng, 180_000);
 	const logChunk = makeTextBlob("build_log", 22_000);
 	let totalBytes = 0;
@@ -432,11 +430,12 @@ function generateResumeDir(dirPath, count) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
+const workspaceDir = join(opts.outDir, "workspace");
 const giantPath = join(opts.outDir, `giant-session-${opts.giantMb}mb.jsonl`);
 const resumeDir = join(opts.outDir, `resume-${opts.resumeSessions}`);
 const manifestPath = join(opts.outDir, `manifest-${opts.giantMb}mb-${opts.resumeSessions}.json`);
 
-mkdirSync(opts.outDir, { recursive: true });
+mkdirSync(workspaceDir, { recursive: true });
 
 if (!opts.force && existsSync(manifestPath) && existsSync(giantPath) && existsSync(resumeDir)) {
 	const existing = JSON.parse(await import("node:fs").then((m) => m.readFileSync(manifestPath, "utf8")));
@@ -445,12 +444,13 @@ if (!opts.force && existsSync(manifestPath) && existsSync(giantPath) && existsSy
 }
 
 const t0 = performance.now();
-const giant = generateGiantSession(giantPath, opts.giantMb);
-const resume = generateResumeDir(resumeDir, opts.resumeSessions);
+const giant = generateGiantSession(giantPath, opts.giantMb, workspaceDir);
+const resume = generateResumeDir(resumeDir, opts.resumeSessions, workspaceDir);
 const elapsedMs = +(performance.now() - t0).toFixed(1);
 
 const manifest = {
 	outDir: opts.outDir,
+	workspaceDir,
 	giantSessionPath: giantPath,
 	giantEntries: giant.entries,
 	giantBytes: giant.bytes,
