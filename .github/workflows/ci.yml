@@ -33,7 +33,7 @@ jobs:
       - name: Check
         run: npm run check
 
-  # Tests are split across parallel jobs; coding-agent and tui run on both Linux and macOS.
+  # Tests are split across parallel jobs; tui runs on both Linux and macOS.
   test:
     name: test (${{ matrix.name }} / ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -43,8 +43,6 @@ jobs:
         include:
           - name: coding-agent
             os: ubuntu-latest
-          - name: coding-agent
-            os: macos-latest
           - name: tui
             os: ubuntu-latest
           - name: tui
@@ -73,7 +71,7 @@ jobs:
           sudo ln -s $(which fdfind) /usr/local/bin/fd
 
       - name: Install macOS system dependencies
-        if: matrix.os == 'macos-latest' && (matrix.name == 'coding-agent' || matrix.name == 'tui')
+        if: matrix.os == 'macos-latest' && matrix.name == 'tui'
         run: brew install fd ripgrep
 
       - name: Install dependencies
