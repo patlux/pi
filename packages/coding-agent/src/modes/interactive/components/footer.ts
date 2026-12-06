@@ -4,8 +4,9 @@ import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
+import type { SessionEntry } from "../../../core/session-manager.ts";
 import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../core/usage-totals.ts";
-import { theme } from "../theme/theme.ts";
+import { getGlobalTheme, type Theme, theme } from "../theme/theme.ts";
 
 /**
  * Sanitize text for display in a single-line status.
@@ -47,12 +48,67 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 interface SessionStats {
 	session: AgentSession;
 	sessionId: string;
+	entriesEpoch: number | undefined;
 	leafId: string | null;
 	entryCount: number;
 	limitsModel: unknown;
 	usageTotals: UsageTotals;
 	latestCacheHitRate: number | undefined;
 	contextUsage: ContextUsage | undefined;
+}
+
+interface FooterRenderCache {
+	width: number;
+	sessionStats: SessionStats;
+	theme: Theme | undefined;
+	pwd: string;
+	autoCompactEnabled: boolean;
+	experimentalEnabled: boolean;
+	modelId: string | undefined;
+	modelProvider: string | undefined;
+	modelContextWindow: number | undefined;
+	modelReasoning: boolean | undefined;
+	thinkingLevel: string | undefined;
+	routedModelId: string | undefined;
+	routedThinkingLevel: string | undefined;
+	usingSubscription: boolean;
+	availableProviderCount: number;
+	extensionStatuses: Array<[string, string]>;
+	lines: string[];
+}
+
+function accumulateEntryUsage(
+	entry: SessionEntry,
+	usageTotals: UsageTotals,
+	latestCacheHitRate: number | undefined,
+): number | undefined {
+	if (entry.type === "usage") {
+		addUsageToTotals(usageTotals, entry.usage);
+	} else if (entry.type === "message" && entry.message.role === "assistant") {
+		addUsageToTotals(usageTotals, entry.message.usage);
+
+		const latestPromptTokens =
+			entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
+		return latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined;
+	} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+		addUsageToTotals(usageTotals, entry.message.usage);
+	} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+		addUsageToTotals(usageTotals, entry.usage);
+	}
+	return latestCacheHitRate;
+}
+
+function extensionStatusesMatch(
+	cached: ReadonlyArray<readonly [string, string]>,
+	current: ReadonlyMap<string, string>,
+): boolean {
+	if (cached.length !== current.size) return false;
+	let index = 0;
+	for (const [key, value] of current) {
+		const pair = cached[index++];
+		if (!pair || pair[0] !== key || pair[1] !== value) return false;
+	}
+	return true;
 }
 
 /**
@@ -64,6 +120,7 @@ export class FooterComponent implements Component {
 	private session: AgentSession;
 	private footerData: ReadonlyFooterDataProvider;
 	private sessionStats?: SessionStats;
+	private renderCache?: FooterRenderCache;
 
 	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
@@ -72,18 +129,20 @@ export class FooterComponent implements Component {
 
 	setSession(session: AgentSession): void {
 		this.session = session;
+		this.renderCache = undefined;
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
 		this.autoCompactEnabled = enabled;
+		this.renderCache = undefined;
 	}
 
 	/**
-	 * No-op: git branch caching now handled by provider.
+	 * Clear rendered line cache. Git branch caching is handled by provider.
 	 * Kept for compatibility with existing call sites in interactive-mode.
 	 */
 	invalidate(): void {
-		// No-op: git branch is cached/invalidated by provider
+		this.renderCache = undefined;
 	}
 
 	/**
@@ -96,8 +155,7 @@ export class FooterComponent implements Component {
 
 	/**
 	 * Usage totals and context usage scan the whole session, and the footer renders on every frame.
-	 * Entries are append-only and every append moves the leaf, so the results only change with the
-	 * session, leaf, entry count, or the model whose context window applies.
+	 * Entries are append-only within an epoch, so incremental appends accumulate only newly added entries.
 	 */
 	private getSessionStats(): SessionStats {
 		const sessionManager = this.session.sessionManager;
@@ -105,11 +163,14 @@ export class FooterComponent implements Component {
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId();
 		const limitsModel = this.session.routedModel?.model ?? this.session.model;
+		const entriesEpoch =
+			typeof sessionManager.getEntriesEpoch === "function" ? sessionManager.getEntriesEpoch() : undefined;
 		const cached = this.sessionStats;
 		if (
 			cached &&
 			cached.session === this.session &&
 			cached.sessionId === sessionId &&
+			cached.entriesEpoch === entriesEpoch &&
 			cached.leafId === leafId &&
 			cached.entryCount === entryCount &&
 			cached.limitsModel === limitsModel
@@ -117,24 +178,36 @@ export class FooterComponent implements Component {
 			return cached;
 		}
 
-		// Calculate cumulative usage from ALL session entries (not just post-compaction messages)
-		const usageTotals = createUsageTotals();
+		let usageTotals: UsageTotals;
 		let latestCacheHitRate: number | undefined;
+		const canAccumulateIncrementally =
+			cached !== undefined &&
+			cached.session === this.session &&
+			cached.sessionId === sessionId &&
+			entriesEpoch !== undefined &&
+			cached.entriesEpoch === entriesEpoch &&
+			entryCount >= cached.entryCount &&
+			typeof sessionManager.forEachEntry === "function";
 
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type === "usage") {
-				addUsageToTotals(usageTotals, entry.usage);
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				addUsageToTotals(usageTotals, entry.message.usage);
-
-				const latestPromptTokens =
-					entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
-				latestCacheHitRate =
-					latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined;
-			} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-				addUsageToTotals(usageTotals, entry.message.usage);
-			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-				addUsageToTotals(usageTotals, entry.usage);
+		if (canAccumulateIncrementally) {
+			usageTotals = { ...cached.usageTotals };
+			latestCacheHitRate = cached.latestCacheHitRate;
+			if (entryCount > cached.entryCount) {
+				sessionManager.forEachEntry((entry) => {
+					latestCacheHitRate = accumulateEntryUsage(entry, usageTotals, latestCacheHitRate);
+				}, cached.entryCount);
+			}
+		} else {
+			// Calculate cumulative usage from ALL session entries (not just post-compaction messages)
+			usageTotals = createUsageTotals();
+			if (typeof sessionManager.forEachEntry === "function") {
+				sessionManager.forEachEntry((entry) => {
+					latestCacheHitRate = accumulateEntryUsage(entry, usageTotals, latestCacheHitRate);
+				});
+			} else {
+				for (const entry of sessionManager.getEntries()) {
+					latestCacheHitRate = accumulateEntryUsage(entry, usageTotals, latestCacheHitRate);
+				}
 			}
 		}
 
@@ -144,6 +217,7 @@ export class FooterComponent implements Component {
 		this.sessionStats = {
 			session: this.session,
 			sessionId,
+			entriesEpoch,
 			leafId,
 			entryCount,
 			limitsModel,
@@ -156,10 +230,9 @@ export class FooterComponent implements Component {
 
 	render(width: number): string[] {
 		const state = this.session.state;
-		const { usageTotals, latestCacheHitRate, contextUsage } = this.getSessionStats();
-		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
-		const contextPercentValue = contextUsage?.percent ?? 0;
-		const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
+		const sessionStats = this.getSessionStats();
+		const { usageTotals, latestCacheHitRate, contextUsage } = sessionStats;
+		const currentTheme = getGlobalTheme();
 
 		// Replace home directory with ~
 		let pwd = formatCwdForFooter(this.session.sessionManager.getCwd(), process.env.HOME || process.env.USERPROFILE);
@@ -176,6 +249,42 @@ export class FooterComponent implements Component {
 			pwd = `${pwd} • ${sessionName}`;
 		}
 
+		// Kimi Coding is subscription-backed despite using API-key authentication.
+		const usingSubscription = state.model
+			? state.model.provider === "kimi-coding" || this.session.modelRuntime.isUsingSubscription(state.model.provider)
+			: false;
+		const experimentalEnabled = areExperimentalFeaturesEnabled();
+		const availableProviderCount = this.footerData.getAvailableProviderCount();
+		const routed = this.session.routedModel;
+		const extensionStatuses = this.footerData.getExtensionStatuses();
+
+		const cachedRender = this.renderCache;
+		if (
+			cachedRender &&
+			cachedRender.width === width &&
+			cachedRender.sessionStats === sessionStats &&
+			cachedRender.theme === currentTheme &&
+			cachedRender.pwd === pwd &&
+			cachedRender.autoCompactEnabled === this.autoCompactEnabled &&
+			cachedRender.experimentalEnabled === experimentalEnabled &&
+			cachedRender.modelId === state.model?.id &&
+			cachedRender.modelProvider === state.model?.provider &&
+			cachedRender.modelContextWindow === state.model?.contextWindow &&
+			cachedRender.modelReasoning === state.model?.reasoning &&
+			cachedRender.thinkingLevel === state.thinkingLevel &&
+			cachedRender.routedModelId === routed?.model.id &&
+			cachedRender.routedThinkingLevel === routed?.thinkingLevel &&
+			cachedRender.usingSubscription === usingSubscription &&
+			cachedRender.availableProviderCount === availableProviderCount &&
+			extensionStatusesMatch(cachedRender.extensionStatuses, extensionStatuses)
+		) {
+			return cachedRender.lines;
+		}
+
+		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
+		const contextPercentValue = contextUsage?.percent ?? 0;
+		const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
+
 		// Build stats line
 		const statsParts = [];
 		if (usageTotals.input) statsParts.push(`↑${formatTokens(usageTotals.input)}`);
@@ -186,10 +295,6 @@ export class FooterComponent implements Component {
 			statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
 		}
 
-		// Kimi Coding is subscription-backed despite using API-key authentication.
-		const usingSubscription = state.model
-			? state.model.provider === "kimi-coding" || this.session.modelRuntime.isUsingSubscription(state.model.provider)
-			: false;
 		if (usageTotals.cost || usingSubscription) {
 			const costStr = `$${usageTotals.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`;
 			statsParts.push(costStr);
@@ -210,7 +315,7 @@ export class FooterComponent implements Component {
 			contextPercentStr = contextPercentDisplay;
 		}
 		statsParts.push(contextPercentStr);
-		if (areExperimentalFeaturesEnabled()) {
+		if (experimentalEnabled) {
 			statsParts.push(`${theme.fg("dim", "•")} ${theme.bold(theme.fg("warning", "xp"))}`);
 		}
 
@@ -238,7 +343,6 @@ export class FooterComponent implements Component {
 				thinkingLevel === "off" ? `${modelName} • thinking off` : `${modelName} • ${thinkingLevel}`;
 		}
 		// A virtual model routes each request; show where the latest response went.
-		const routed = this.session.routedModel;
 		if (routed) {
 			const level = routed.thinkingLevel ? ` • ${routed.thinkingLevel}` : "";
 			rightSideWithoutProvider += ` → ${routed.model.id}${level}`;
@@ -246,7 +350,7 @@ export class FooterComponent implements Component {
 
 		// Prepend the provider in parentheses if there are multiple providers and there's enough room
 		let rightSide = rightSideWithoutProvider;
-		if (this.footerData.getAvailableProviderCount() > 1 && state.model) {
+		if (availableProviderCount > 1 && state.model) {
 			rightSide = `(${state.model!.provider}) ${rightSideWithoutProvider}`;
 			if (statsLeftWidth + minPadding + visibleWidth(rightSide) > width) {
 				// Too wide, fall back
@@ -287,7 +391,6 @@ export class FooterComponent implements Component {
 		const lines = [pwdLine, dimStatsLeft + dimRemainder];
 
 		// Add extension statuses on a single line, sorted by key alphabetically
-		const extensionStatuses = this.footerData.getExtensionStatuses();
 		if (extensionStatuses.size > 0) {
 			const sortedStatuses = Array.from(extensionStatuses.entries())
 				.sort(([a], [b]) => a.localeCompare(b))
@@ -296,6 +399,26 @@ export class FooterComponent implements Component {
 			// Truncate to terminal width with dim ellipsis for consistency with footer style
 			lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
 		}
+
+		this.renderCache = {
+			width,
+			sessionStats,
+			theme: currentTheme,
+			pwd,
+			autoCompactEnabled: this.autoCompactEnabled,
+			experimentalEnabled,
+			modelId: state.model?.id,
+			modelProvider: state.model?.provider,
+			modelContextWindow: state.model?.contextWindow,
+			modelReasoning: state.model?.reasoning,
+			thinkingLevel: state.thinkingLevel,
+			routedModelId: routed?.model.id,
+			routedThinkingLevel: routed?.thinkingLevel,
+			usingSubscription,
+			availableProviderCount,
+			extensionStatuses: extensionStatuses.size > 0 ? Array.from(extensionStatuses.entries()) : [],
+			lines,
+		};
 
 		return lines;
 	}

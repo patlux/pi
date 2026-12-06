@@ -1,0 +1,564 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AssistantMessage, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { Text, type TUI } from "@earendil-works/pi-tui";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.ts";
+import { detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats.ts";
+import { computeFileLists, createFileOps, extractFileOpsFromMessage } from "../src/core/compaction/utils.ts";
+import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { writeRenderers } from "../src/core/tools/renderers/write.ts";
+import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
+import { FooterComponent } from "../src/modes/interactive/components/footer.ts";
+import { createMermaidMarkdownTransformer } from "../src/modes/interactive/components/mermaid.ts";
+import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { stripAnsi } from "../src/utils/ansi.ts";
+import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
+import { createHarness } from "./suite/harness.ts";
+
+const tui = { requestRender: () => {} } as unknown as TUI;
+
+function toolCallMessage(name: "read" | "write" | "edit", path: string): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "toolCall", id: `call-${name}-${path}`, name, arguments: { path } }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-5",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "toolUse",
+		timestamp: 1,
+	};
+}
+
+describe("chat performance optimizations", () => {
+	beforeEach(() => initTheme("dark"));
+	afterEach(() => vi.restoreAllMocks());
+
+	it("computeFileLists bounds tracked read and modified files to the 200 most recently touched", () => {
+		const ops = createFileOps();
+		for (let i = 0; i < 350; i++) {
+			extractFileOpsFromMessage(toolCallMessage("read", `/repo/read-${String(i).padStart(4, "0")}.ts`), ops);
+		}
+		// Re-reading an old file refreshes its recency so it stays in the retained window.
+		extractFileOpsFromMessage(toolCallMessage("read", "/repo/read-0000.ts"), ops);
+		for (let i = 0; i < 250; i++) {
+			extractFileOpsFromMessage(toolCallMessage("edit", `/repo/edit-${String(i).padStart(4, "0")}.ts`), ops);
+		}
+		extractFileOpsFromMessage(toolCallMessage("edit", "/repo/edit-0000.ts"), ops);
+
+		const lists = computeFileLists(ops);
+		expect(lists.readFiles).toHaveLength(200);
+		expect(lists.modifiedFiles).toHaveLength(200);
+		expect(lists.readFiles).toContain("/repo/read-0000.ts");
+		expect(lists.readFiles).toContain("/repo/read-0349.ts");
+		expect(lists.readFiles).not.toContain("/repo/read-0001.ts");
+		expect(lists.modifiedFiles).toContain("/repo/edit-0000.ts");
+		expect(lists.modifiedFiles).toContain("/repo/edit-0249.ts");
+		expect(lists.modifiedFiles).not.toContain("/repo/edit-0001.ts");
+	});
+
+	it("ToolExecutionComponent drops structuredContent and caches self-shell render identity", () => {
+		const row = new ToolExecutionComponent(
+			"custom_self",
+			"call-1",
+			{},
+			{},
+			{
+				renderShell: "self",
+				renderCall: () => new Text("call-line", 0, 0),
+				renderResult: () => new Text("result-line", 0, 0),
+			},
+			tui,
+			"/",
+		);
+
+		const bigStructured = { output: "x".repeat(1024 * 1024), exit_code: 0 };
+		row.updateResult(
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { ok: true },
+				structuredContent: bigStructured,
+				isError: false,
+				durationMs: 12,
+			} as Parameters<ToolExecutionComponent["updateResult"]>[0],
+			false,
+		);
+
+		// Verify structuredContent is not pinned on the component's stored result.
+		const stored = (row as unknown as { result?: Record<string, unknown> }).result;
+		expect(stored).toBeDefined();
+		expect("structuredContent" in (stored ?? {})).toBe(false);
+
+		const first = row.render(80);
+		const second = row.render(80);
+		expect(second).toBe(first);
+
+		const narrow = row.render(40);
+		expect(narrow).not.toBe(first);
+		expect(row.render(40)).toBe(narrow);
+	});
+
+	it("collapsed write renderer only highlights the visible preview for large files (>200 lines)", () => {
+		const content = Array.from({ length: 400 }, (_, i) => `export const value_${i} = ${i};`).join("\n");
+		const highlight = vi.spyOn(syntaxHighlight, "highlight");
+		const row = new ToolExecutionComponent(
+			"write",
+			"w-big",
+			{ path: "big.ts", content },
+			{},
+			writeRenderers,
+			tui,
+			"/",
+		);
+		row.setArgsComplete();
+		const collapsedLines = row.render(120).join("\n");
+		expect(collapsedLines).toContain("value_0");
+		expect(collapsedLines).toContain("390 more lines, 400 total");
+		// Every highlight call for the collapsed preview received <= 10 lines instead of all 400.
+		for (const call of highlight.mock.calls) {
+			const codeArg = String(call[0]);
+			expect(codeArg.split("\n").length).toBeLessThanOrEqual(10);
+		}
+
+		row.setExpanded(true);
+		const expandedLines = row.render(120).join("\n");
+		expect(expandedLines).toContain("value_399");
+	});
+
+	it("SessionManager.buildSessionProjection avoids calling getEntries()", () => {
+		const sm = SessionManager.inMemory();
+		sm.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		sm.appendMessage(toolCallMessage("read", "/repo/a.ts"));
+		const getEntriesSpy = vi.spyOn(sm, "getEntries");
+		const projection = sm.buildSessionProjection();
+		expect(projection.messages).toHaveLength(2);
+		expect(getEntriesSpy).not.toHaveBeenCalled();
+	});
+
+	it("read-only turn_end handlers reuse one session projection without rebuilding SessionManager.inMemory", async () => {
+		const observedCounts: number[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					for (let i = 0; i < 5; i++) {
+						pi.on("turn_end", (event) => {
+							observedCounts.push(event.context.contextMessages.length);
+						});
+					}
+				},
+			],
+		});
+		try {
+			harness.setResponses([fauxAssistantMessage("hello back")]);
+			const inMemorySpy = vi.spyOn(SessionManager, "inMemory");
+			const projectionSpy = vi.spyOn(harness.sessionManager, "buildSessionProjection");
+
+			await harness.session.prompt("hello");
+
+			expect(observedCounts).toHaveLength(5);
+			expect(observedCounts.every((count) => count >= 2)).toBe(true);
+			expect(inMemorySpy).not.toHaveBeenCalled();
+			// At most a single projection build is needed across all 5 read-only turn_end handlers
+			// (plus any normal prompt-time projection calls, never 5+ per boundary).
+			expect(projectionSpy.mock.calls.length).toBeLessThanOrEqual(4);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("SessionManager dehydrates pre-compaction payloads losslessly and rehydrates on branch/fork", () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-cold-session-"));
+		try {
+			const sm = SessionManager.create(tempDir, tempDir);
+			const bigImage = `IMG_${"A".repeat(4000)}_END`;
+			const bigThinking = `THINK_${"ü".repeat(9000)}_END`;
+			const bigWriteContent = `CODE_${"x".repeat(12000)}_END`;
+			const bigToolText = `OUT_${"äöüß🚀".repeat(2500)}_END`;
+			const bigDetails = { payload: "D".repeat(12000), lines: [1, 2, 3] };
+			const activeImage = `ACTIVE_${"B".repeat(4000)}_END`;
+
+			const firstUserId = sm.appendMessage({
+				role: "user",
+				content: [
+					{ type: "text", text: "Schau dir das Bild an — äöüß 🚀" },
+					{ type: "image", mimeType: "image/png", data: bigImage },
+				],
+				timestamp: 1,
+			});
+			const firstAssistantId = sm.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: bigThinking },
+					{ type: "text", text: "Writing file" },
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "write",
+						arguments: { path: "demo.ts", content: bigWriteContent },
+					},
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-5",
+				usage: {
+					input: 100,
+					output: 50,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 150,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+				},
+				stopReason: "toolUse",
+				timestamp: 2,
+			});
+			const firstToolResultId = sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "write",
+				content: [{ type: "text", text: bigToolText }],
+				details: bigDetails,
+				isError: false,
+				timestamp: 3,
+			});
+			const keptUserId = sm.appendMessage({
+				role: "user",
+				content: [
+					{ type: "text", text: "Kept message" },
+					{ type: "image", mimeType: "image/png", data: activeImage },
+				],
+				timestamp: 4,
+			});
+
+			// Before compaction, all entries are active and hydrated.
+			expect(sm.getColdEntryCount()).toBe(0);
+
+			sm.appendCompaction("Compacted earlier turn", keptUserId, 15000);
+			expect(sm.getColdEntryCount()).toBe(3);
+
+			// Pre-compaction large payloads use lazy getters; preview text & active entries stay plain values.
+			const coldUser = sm.getEntry(firstUserId);
+			expect(coldUser?.type).toBe("message");
+			if (
+				coldUser?.type === "message" &&
+				coldUser.message.role === "user" &&
+				Array.isArray(coldUser.message.content)
+			) {
+				const textDesc = Object.getOwnPropertyDescriptor(coldUser.message.content[0], "text");
+				const imgDesc = Object.getOwnPropertyDescriptor(coldUser.message.content[1], "data");
+				expect(textDesc?.get).toBeUndefined();
+				expect(typeof imgDesc?.get).toBe("function");
+				// Transparent access & serialization recover the exact bytes.
+				expect((coldUser.message.content[1] as { data: string }).data).toBe(bigImage);
+				expect(JSON.parse(JSON.stringify(coldUser)).message.content[1].data).toBe(bigImage);
+				expect(structuredClone(coldUser.message.content[1])).toEqual({
+					type: "image",
+					mimeType: "image/png",
+					data: bigImage,
+				});
+			}
+
+			const coldAssistant = sm.getEntry(firstAssistantId);
+			if (coldAssistant?.type === "message" && coldAssistant.message.role === "assistant") {
+				const thinkingDesc = Object.getOwnPropertyDescriptor(coldAssistant.message.content[0], "thinking");
+				const pathDesc = Object.getOwnPropertyDescriptor(
+					(coldAssistant.message.content[2] as { arguments: Record<string, unknown> }).arguments,
+					"path",
+				);
+				const contentDesc = Object.getOwnPropertyDescriptor(
+					(coldAssistant.message.content[2] as { arguments: Record<string, unknown> }).arguments,
+					"content",
+				);
+				expect(typeof thinkingDesc?.get).toBe("function");
+				expect(pathDesc?.get).toBeUndefined();
+				expect(typeof contentDesc?.get).toBe("function");
+				expect((coldAssistant.message.content[0] as { thinking: string }).thinking).toBe(bigThinking);
+				expect((coldAssistant.message.content[2] as { arguments: Record<string, unknown> }).arguments.content).toBe(
+					bigWriteContent,
+				);
+			}
+
+			const coldTool = sm.getEntry(firstToolResultId);
+			if (coldTool?.type === "message" && coldTool.message.role === "toolResult") {
+				expect(typeof Object.getOwnPropertyDescriptor(coldTool.message.content[0], "text")?.get).toBe("function");
+				expect(typeof Object.getOwnPropertyDescriptor(coldTool.message, "details")?.get).toBe("function");
+				expect((coldTool.message.content[0] as { text: string }).text).toBe(bigToolText);
+				expect(coldTool.message.details).toEqual(bigDetails);
+			}
+
+			const activeUser = sm.getEntry(keptUserId);
+			if (
+				activeUser?.type === "message" &&
+				activeUser.message.role === "user" &&
+				Array.isArray(activeUser.message.content)
+			) {
+				expect(Object.getOwnPropertyDescriptor(activeUser.message.content[1], "data")?.get).toBeUndefined();
+				expect((activeUser.message.content[1] as { data: string }).data).toBe(activeImage);
+			}
+
+			// Reopening a large (>256 KiB) persisted compacted session exercises streaming dehydration.
+			const bigExtraImage = `EXTRA_${"Z".repeat(300_000)}_END`;
+			sm.appendMessage({
+				role: "user",
+				content: [{ type: "image", mimeType: "image/png", data: bigExtraImage }],
+				timestamp: 5,
+			});
+			const newestKeptId = sm.appendMessage({ role: "user", content: "Latest kept", timestamp: 6 });
+			sm.appendCompaction("Second compaction", newestKeptId, 50_000);
+
+			const sessionFile = sm.getSessionFile()!;
+			const reopened = SessionManager.open(sessionFile, tempDir);
+			expect(reopened.getColdEntryCount()).toBeGreaterThanOrEqual(4);
+			const reopenedUser = reopened.getEntry(firstUserId);
+			if (
+				reopenedUser?.type === "message" &&
+				reopenedUser.message.role === "user" &&
+				Array.isArray(reopenedUser.message.content)
+			) {
+				expect(typeof Object.getOwnPropertyDescriptor(reopenedUser.message.content[1], "data")?.get).toBe(
+					"function",
+				);
+				expect((reopenedUser.message.content[1] as { data: string }).data).toBe(bigImage);
+			}
+
+			// Branching back to a pre-compaction entry rehydrates it into plain properties.
+			reopened.branch(firstToolResultId);
+			const rehydratedUser = reopened.getEntry(firstUserId);
+			if (
+				rehydratedUser?.type === "message" &&
+				rehydratedUser.message.role === "user" &&
+				Array.isArray(rehydratedUser.message.content)
+			) {
+				expect(Object.getOwnPropertyDescriptor(rehydratedUser.message.content[1], "data")?.get).toBeUndefined();
+				expect((rehydratedUser.message.content[1] as { data: string }).data).toBe(bigImage);
+			}
+
+			// Extracting a branched session materializes data cleanly even if the source file is removed.
+			const branchedFile = reopened.createBranchedSession(firstToolResultId);
+			expect(branchedFile).toBeDefined();
+			rmSync(sessionFile, { force: true });
+			const fromBranched = SessionManager.open(branchedFile!, tempDir);
+			const branchedUser = fromBranched.getEntry(firstUserId);
+			if (
+				branchedUser?.type === "message" &&
+				branchedUser.message.role === "user" &&
+				Array.isArray(branchedUser.message.content)
+			) {
+				expect((branchedUser.message.content[1] as { data: string }).data).toBe(bigImage);
+			}
+
+			// In-memory sessions never dehydrate.
+			const inMem = SessionManager.inMemory();
+			inMem.appendMessage({
+				role: "user",
+				content: [{ type: "image", mimeType: "image/png", data: bigImage }],
+				timestamp: 1,
+			});
+			const memKept = inMem.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+			inMem.appendCompaction("summary", memKept, 100);
+			expect(inMem.getColdEntryCount()).toBe(0);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("FooterComponent accumulates appended usage incrementally and caches rendered lines", () => {
+		const sm = SessionManager.inMemory("/tmp/footer-test");
+		const makeAssistant = (cost: number): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5",
+			usage: {
+				input: 100,
+				output: 20,
+				cacheRead: 50,
+				cacheWrite: 50,
+				totalTokens: 220,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		const firstId = sm.appendMessage(makeAssistant(0.5));
+		const session = {
+			state: {
+				model: { id: "claude-opus-5", provider: "anthropic", contextWindow: 200_000, reasoning: false },
+				thinkingLevel: "off",
+			},
+			sessionManager: sm,
+			getContextUsage: () => ({ contextWindow: 200_000, percent: 10 }),
+			routedModel: undefined,
+			modelRuntime: { isUsingSubscription: () => false },
+		} as unknown as AgentSession;
+		const footerData: ReadonlyFooterDataProvider = {
+			getGitBranch: () => "main",
+			getExtensionStatuses: () => new Map(),
+			getAvailableProviderCount: () => 1,
+			onBranchChange: () => () => {},
+		};
+		const getEntriesSpy = vi.spyOn(sm, "getEntries");
+		const forEachSpy = vi.spyOn(sm, "forEachEntry");
+
+		const footer = new FooterComponent(session, footerData);
+		const firstLines = footer.render(120);
+		expect(stripAnsi(firstLines[1])).toContain("$0.500");
+		expect(getEntriesSpy).not.toHaveBeenCalled();
+
+		// Unchanged frame returns exact cached array identity.
+		expect(footer.render(120)).toBe(firstLines);
+
+		// Appending a new entry scans only from the previous count (startIndex = 1).
+		sm.appendMessage(makeAssistant(0.25));
+		const secondLines = footer.render(120);
+		expect(secondLines).not.toBe(firstLines);
+		expect(stripAnsi(secondLines[1])).toContain("$0.750");
+		expect(forEachSpy).toHaveBeenLastCalledWith(expect.any(Function), 1);
+
+		// Branching back without appending does not double-count existing usage.
+		sm.branch(firstId);
+		const afterBranchLines = footer.render(120);
+		expect(stripAnsi(afterBranchLines[1])).toContain("$0.750");
+	});
+
+	it("AssistantMessageComponent reuses Spacer and MouseRegion children during streaming", () => {
+		const makeStreamingMsg = (text: string): AssistantMessage => ({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Step one" },
+				{ type: "text", text },
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		});
+		const component = new AssistantMessageComponent(makeStreamingMsg("Hello"), false);
+		const contentContainer = (
+			component as unknown as { contentContainer: { children: unknown[]; clear: () => void } }
+		).contentContainer;
+		const initialChildren = [...contentContainer.children];
+		const clearSpy = vi.spyOn(contentContainer, "clear");
+
+		component.updateContent(makeStreamingMsg("Hello world"), true);
+		expect(clearSpy).not.toHaveBeenCalled();
+		expect(contentContainer.children).toHaveLength(initialChildren.length);
+		for (let i = 0; i < initialChildren.length; i++) {
+			expect(contentContainer.children[i]).toBe(initialChildren[i]);
+		}
+	});
+
+	it("SessionManager zero-parse cold streaming preserves exact keys/values and buildSessionInfo matches", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-zero-parse-"));
+		try {
+			const sm = SessionManager.create(tempDir, tempDir);
+			sm.appendMessage({ role: "user", content: "first prompt", timestamp: 1000 });
+			sm.appendMessage(toolCallMessage("read", "/repo/a.ts"));
+			const toolNoDetId = sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-read-/repo/a.ts",
+				toolName: "read",
+				content: [{ type: "text", text: `TOOL_NO_DET_${"A".repeat(120_000)}` }],
+				isError: false,
+				timestamp: 2000,
+			});
+			const toolWithDetId = sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-2",
+				toolName: "bash",
+				content: [{ type: "text", text: `TOOL_WITH_DET_${"B".repeat(120_000)}` }],
+				details: { exitCode: 0, lines: ["x", "y"] },
+				isError: true,
+				durationMs: 42.5,
+				timestamp: 3000,
+			} as Parameters<SessionManager["appendMessage"]>[0]);
+			const customId = sm.appendCustomEntry("ext-state", { blob: "C".repeat(60_000), nested: { id: "inner" } });
+			const cmNoDetId = sm.appendCustomMessageEntry("ext-msg", `CM_${"D".repeat(30_000)}`, true);
+			const cmWithDetId = sm.appendCustomMessageEntry("ext-msg-det", `CM2_${"E".repeat(30_000)}`, false, {
+				meta: "F".repeat(5000),
+			});
+			const keptId = sm.appendMessage({ role: "user", content: "active question", timestamp: 4000 });
+			const compId = sm.appendCompaction(`SUMMARY_${"S".repeat(4000)}`, keptId, 50_000, {
+				info: "Z".repeat(4000),
+			});
+			const newestKeptId = sm.appendMessage({ role: "user", content: "newest active", timestamp: 5000 });
+			sm.appendCompaction("Latest active compaction", newestKeptId, 60_000);
+
+			const filePath = sm.getSessionFile()!;
+			const reopened = SessionManager.open(filePath, tempDir);
+			// All large pre-compaction entries stay cold on reopen (>256 KiB file).
+			expect(reopened.getColdEntryCount()).toBeGreaterThanOrEqual(6);
+
+			for (const id of [toolNoDetId, toolWithDetId, customId, cmNoDetId, cmWithDetId, compId]) {
+				const orig = JSON.parse(JSON.stringify(sm.getEntry(id))) as Record<string, unknown>;
+				const cold = reopened.getEntry(id);
+				expect(Object.keys(cold!)).toEqual(Object.keys(orig));
+				expect(JSON.stringify(cold)).toBe(JSON.stringify(orig));
+				expect(structuredClone(cold)).toEqual(orig);
+			}
+
+			// SessionManager.list() binary scanner extracts exact messageCount, firstMessage, and timestamps.
+			const listed = await SessionManager.list(tempDir, tempDir);
+			expect(listed).toHaveLength(1);
+			expect(listed[0].messageCount).toBe(6);
+			expect(listed[0].firstMessage).toBe("first prompt");
+			expect(listed[0].modified.getTime()).toBe(5000);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("detectCacheMissReverse matches detectCacheMiss without copying all entries", () => {
+		const sm = SessionManager.inMemory("/tmp/cache-miss-test");
+		const mkAsst = (ts: number, cacheRead: number, cacheWrite: number): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5",
+			usage: {
+				input: 100,
+				output: 20,
+				cacheRead,
+				cacheWrite,
+				totalTokens: 120 + cacheRead + cacheWrite,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: ts,
+		});
+		const models = { getModel: () => ({ cost: { cacheRead: 0.3 } }) };
+		sm.appendMessage(mkAsst(1_700_000_000_000, 50_000, 1_000));
+		const nextMsg = mkAsst(1_700_000_010_000, 0, 50_000);
+		const expected = detectCacheMiss(sm.getEntries(), nextMsg, models);
+		const actual = detectCacheMissReverse((cb) => sm.forEachEntryReverse(cb), nextMsg, models);
+		expect(actual).toEqual(expected);
+		expect(actual).toBeDefined();
+	});
+
+	it("Mermaid transformer fast-exits without lexing when no mermaid fence is present", () => {
+		const transform = createMermaidMarkdownTransformer({ getMode: () => "streaming" });
+		const plain = "## Heading\n\nSome prose with `code` and **bold**.\n";
+		expect(transform(plain, { messageType: "assistant", isStreaming: true, availableWidth: 100 })).toBe(plain);
+	});
+});

@@ -110,12 +110,15 @@ interface ToolCallInfo {
 class TreeList implements Component {
 	private flatNodes: FlatNode[] = [];
 	private filteredNodes: FlatNode[] = [];
+	private entryById: Map<string, FlatNode> = new Map();
+	private filteredIndexById: Map<string, number> = new Map();
 	private selectedIndex = 0;
 	private currentLeafId: string | null;
 	private maxVisibleLines: number;
 	private filterMode: FilterMode = "default";
 	private searchQuery = "";
 	private toolCallMap: Map<string, ToolCallInfo> = new Map();
+	private toolCallMapBuilt = false;
 	private multipleRoots = false;
 	private showLabelTimestamps = false;
 	private activePathIds: Set<string> = new Set();
@@ -157,21 +160,12 @@ class TreeList implements Component {
 	private findNearestVisibleIndex(entryId: string | null): number {
 		if (this.filteredNodes.length === 0) return 0;
 
-		// Build a map for parent lookup
-		const entryMap = new Map<string, FlatNode>();
-		for (const flatNode of this.flatNodes) {
-			entryMap.set(flatNode.node.entry.id, flatNode);
-		}
-
-		// Build a map of visible entry IDs to their indices in filteredNodes
-		const visibleIdToIndex = new Map<string, number>(this.filteredNodes.map((node, i) => [node.node.entry.id, i]));
-
 		// Walk from entryId up to root, looking for a visible entry
 		let currentId = entryId;
 		while (currentId !== null) {
-			const index = visibleIdToIndex.get(currentId);
+			const index = this.filteredIndexById.get(currentId);
 			if (index !== undefined) return index;
-			const node = entryMap.get(currentId);
+			const node = this.entryById.get(currentId);
 			if (!node) break;
 			currentId = node.node.entry.parentId ?? null;
 		}
@@ -185,25 +179,70 @@ class TreeList implements Component {
 		this.activePathIds.clear();
 		if (!this.currentLeafId) return;
 
-		// Build a map of id -> entry for parent lookup
-		const entryMap = new Map<string, FlatNode>();
-		for (const flatNode of this.flatNodes) {
-			entryMap.set(flatNode.node.entry.id, flatNode);
-		}
-
 		// Walk from leaf to root
 		let currentId: string | null = this.currentLeafId;
 		while (currentId) {
 			this.activePathIds.add(currentId);
-			const node = entryMap.get(currentId);
+			const node = this.entryById.get(currentId);
 			if (!node) break;
 			currentId = node.node.entry.parentId ?? null;
 		}
 	}
 
+	private lookupToolCall(entry: SessionTreeNode["entry"], toolCallId: string): ToolCallInfo | undefined {
+		const cached = this.toolCallMap.get(toolCallId);
+		if (cached || this.toolCallMapBuilt) return cached;
+
+		// Fast path: check immediate ancestor chain (covers normal assistant -> toolResult adjacency in O(1)).
+		let parentId: string | null = entry.parentId ?? null;
+		for (let hops = 0; hops < 8 && parentId !== null; hops++) {
+			const parentFlat = this.entryById.get(parentId);
+			if (!parentFlat) break;
+			const parentEntry = parentFlat.node.entry;
+			if (parentEntry.type === "message" && parentEntry.message.role === "assistant") {
+				const content = (parentEntry.message as { content?: unknown }).content;
+				if (Array.isArray(content)) {
+					for (let c = 0; c < content.length; c++) {
+						const block = content[c];
+						if (typeof block === "object" && block !== null && "type" in block && block.type === "toolCall") {
+							const tc = block as { id: string; name: string; arguments: Record<string, unknown> };
+							if (tc.id === toolCallId) {
+								const info: ToolCallInfo = { name: tc.name, arguments: tc.arguments };
+								this.toolCallMap.set(tc.id, info);
+								return info;
+							}
+						}
+					}
+				}
+			}
+			parentId = parentEntry.parentId ?? null;
+		}
+
+		// Fallback: index all assistant tool calls once for arbitrary non-adjacent trees.
+		this.toolCallMapBuilt = true;
+		for (let i = 0; i < this.flatNodes.length; i++) {
+			const nodeEntry = this.flatNodes[i].node.entry;
+			if (nodeEntry.type === "message" && nodeEntry.message.role === "assistant") {
+				const content = (nodeEntry.message as { content?: unknown }).content;
+				if (Array.isArray(content)) {
+					for (let c = 0; c < content.length; c++) {
+						const block = content[c];
+						if (typeof block === "object" && block !== null && "type" in block && block.type === "toolCall") {
+							const tc = block as { id: string; name: string; arguments: Record<string, unknown> };
+							this.toolCallMap.set(tc.id, { name: tc.name, arguments: tc.arguments });
+						}
+					}
+				}
+			}
+		}
+		return this.toolCallMap.get(toolCallId);
+	}
+
 	private flattenTree(roots: SessionTreeNode[]): FlatNode[] {
 		const result: FlatNode[] = [];
+		this.entryById.clear();
 		this.toolCallMap.clear();
+		this.toolCallMapBuilt = false;
 
 		// Indentation rules:
 		// - At indent 0: stay at 0 unless parent has >1 children (then +1)
@@ -216,37 +255,48 @@ class TreeList implements Component {
 
 		// Determine which subtrees contain the active leaf (to sort current branch first)
 		// Use iterative post-order traversal to avoid stack overflow
-		const containsActive = new Map<SessionTreeNode, boolean>();
+		const containsActive = new Set<SessionTreeNode>();
 		const leafId = this.currentLeafId;
-		{
+		if (leafId !== null) {
 			// Build list in pre-order, then process in reverse for post-order effect
 			const allNodes: SessionTreeNode[] = [];
 			const preOrderStack: SessionTreeNode[] = [...roots];
+			let hasBranching = roots.length > 1;
 			while (preOrderStack.length > 0) {
 				const node = preOrderStack.pop()!;
 				allNodes.push(node);
+				const children = node.children;
+				if (children.length > 1) hasBranching = true;
 				// Push children in reverse so they're processed left-to-right
-				for (let i = node.children.length - 1; i >= 0; i--) {
-					preOrderStack.push(node.children[i]);
+				for (let i = children.length - 1; i >= 0; i--) {
+					preOrderStack.push(children[i]);
 				}
 			}
-			// Process in reverse (post-order): children before parents
-			for (let i = allNodes.length - 1; i >= 0; i--) {
-				const node = allNodes[i];
-				let has = leafId !== null && node.entry.id === leafId;
-				for (const child of node.children) {
-					if (containsActive.get(child)) {
-						has = true;
+			// Only compute containsActive post-order when the tree actually branches.
+			if (hasBranching) {
+				for (let i = allNodes.length - 1; i >= 0; i--) {
+					const node = allNodes[i];
+					if (node.entry.id === leafId) {
+						containsActive.add(node);
+						continue;
+					}
+					for (let j = 0; j < node.children.length; j++) {
+						if (containsActive.has(node.children[j])) {
+							containsActive.add(node);
+							break;
+						}
 					}
 				}
-				containsActive.set(node, has);
 			}
 		}
 
 		// Add roots in reverse order, prioritizing the one containing the active leaf
 		// If multiple roots, treat them as children of a virtual root that branches
 		const multipleRoots = roots.length > 1;
-		const orderedRoots = [...roots].sort((a, b) => Number(containsActive.get(b)) - Number(containsActive.get(a)));
+		const orderedRoots =
+			roots.length > 1
+				? [...roots].sort((a, b) => Number(containsActive.has(b)) - Number(containsActive.has(a)))
+				: roots;
 		for (let i = orderedRoots.length - 1; i >= 0; i--) {
 			const isLast = i === orderedRoots.length - 1;
 			stack.push([orderedRoots[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, isLast, [], multipleRoots]);
@@ -255,38 +305,31 @@ class TreeList implements Component {
 		while (stack.length > 0) {
 			const [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild] = stack.pop()!;
 
-			// Extract tool calls from assistant messages for later lookup
-			const entry = node.entry;
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				const content = (entry.message as { content?: unknown }).content;
-				if (Array.isArray(content)) {
-					for (const block of content) {
-						if (typeof block === "object" && block !== null && "type" in block && block.type === "toolCall") {
-							const tc = block as { id: string; name: string; arguments: Record<string, unknown> };
-							this.toolCallMap.set(tc.id, { name: tc.name, arguments: tc.arguments });
-						}
-					}
-				}
-			}
-
-			result.push({ node, indent, showConnector, isLast, gutters, isVirtualRootChild });
+			const flatNode: FlatNode = { node, indent, showConnector, isLast, gutters, isVirtualRootChild };
+			result.push(flatNode);
+			this.entryById.set(node.entry.id, flatNode);
 
 			const children = node.children;
+			if (children.length === 0) continue;
 			const multipleChildren = children.length > 1;
 
 			// Order children so the branch containing the active leaf comes first
-			const orderedChildren = (() => {
+			let orderedChildren: SessionTreeNode[];
+			if (multipleChildren) {
 				const prioritized: SessionTreeNode[] = [];
 				const rest: SessionTreeNode[] = [];
-				for (const child of children) {
-					if (containsActive.get(child)) {
+				for (let c = 0; c < children.length; c++) {
+					const child = children[c];
+					if (containsActive.has(child)) {
 						prioritized.push(child);
 					} else {
 						rest.push(child);
 					}
 				}
-				return [...prioritized, ...rest];
-			})();
+				orderedChildren = prioritized.length > 0 && rest.length > 0 ? [...prioritized, ...rest] : children;
+			} else {
+				orderedChildren = children;
+			}
 
 			// Calculate child indent
 			let childIndent: number;
@@ -438,24 +481,25 @@ class TreeList implements Component {
 	 * Keep indentation semantics aligned with flattenTree() so single-child chains don't drift right.
 	 */
 	private recalculateVisualStructure(): void {
-		if (this.filteredNodes.length === 0) return;
-
-		const visibleIds = new Set(this.filteredNodes.map((n) => n.node.entry.id));
-
-		// Build entry map for efficient parent lookup (using full tree)
-		const entryMap = new Map<string, FlatNode>();
-		for (const flatNode of this.flatNodes) {
-			entryMap.set(flatNode.node.entry.id, flatNode);
+		this.filteredIndexById.clear();
+		if (this.filteredNodes.length === 0) {
+			this.visibleParentMap.clear();
+			this.visibleChildrenMap.clear();
+			return;
 		}
 
-		// Find nearest visible ancestor for a node
+		for (let i = 0; i < this.filteredNodes.length; i++) {
+			this.filteredIndexById.set(this.filteredNodes[i].node.entry.id, i);
+		}
+
+		// Find nearest visible ancestor for a node using persistent entryById and filteredIndexById.
 		const findVisibleAncestor = (nodeId: string): string | null => {
-			let currentId = entryMap.get(nodeId)?.node.entry.parentId ?? null;
+			let currentId = this.entryById.get(nodeId)?.node.entry.parentId ?? null;
 			while (currentId !== null) {
-				if (visibleIds.has(currentId)) {
+				if (this.filteredIndexById.has(currentId)) {
 					return currentId;
 				}
-				currentId = entryMap.get(currentId)?.node.entry.parentId ?? null;
+				currentId = this.entryById.get(currentId)?.node.entry.parentId ?? null;
 			}
 			return null;
 		};
@@ -467,26 +511,22 @@ class TreeList implements Component {
 		const visibleChildren = new Map<string | null, string[]>();
 		visibleChildren.set(null, []); // root-level nodes
 
-		for (const flatNode of this.filteredNodes) {
-			const nodeId = flatNode.node.entry.id;
+		for (let i = 0; i < this.filteredNodes.length; i++) {
+			const nodeId = this.filteredNodes[i].node.entry.id;
 			const ancestorId = findVisibleAncestor(nodeId);
 			visibleParent.set(nodeId, ancestorId);
 
-			if (!visibleChildren.has(ancestorId)) {
-				visibleChildren.set(ancestorId, []);
+			let children = visibleChildren.get(ancestorId);
+			if (!children) {
+				children = [];
+				visibleChildren.set(ancestorId, children);
 			}
-			visibleChildren.get(ancestorId)!.push(nodeId);
+			children.push(nodeId);
 		}
 
 		// Update multipleRoots based on visible roots
 		const visibleRootIds = visibleChildren.get(null)!;
 		this.multipleRoots = visibleRootIds.length > 1;
-
-		// Build a map for quick lookup: nodeId → FlatNode
-		const filteredNodeMap = new Map<string, FlatNode>();
-		for (const flatNode of this.filteredNodes) {
-			filteredNodeMap.set(flatNode.node.entry.id, flatNode);
-		}
 
 		// DFS over the visible tree using flattenTree() indentation semantics
 		// Stack items: [nodeId, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild]
@@ -510,8 +550,9 @@ class TreeList implements Component {
 		while (stack.length > 0) {
 			const [nodeId, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild] = stack.pop()!;
 
-			const flatNode = filteredNodeMap.get(nodeId);
-			if (!flatNode) continue;
+			const flatIdx = this.filteredIndexById.get(nodeId);
+			if (flatIdx === undefined) continue;
+			const flatNode = this.filteredNodes[flatIdx];
 
 			// Update this node's visual properties
 			flatNode.indent = indent;
@@ -521,7 +562,8 @@ class TreeList implements Component {
 			flatNode.isVirtualRootChild = isVirtualRootChild;
 
 			// Get visible children of this node
-			const children = visibleChildren.get(nodeId) || [];
+			const children = visibleChildren.get(nodeId);
+			if (!children || children.length === 0) continue;
 			const multipleChildren = children.length > 1;
 
 			// Child indent follows flattenTree(): branch points (and first generation after a branch) shift +1
@@ -639,12 +681,10 @@ class TreeList implements Component {
 	}
 
 	updateNodeLabel(entryId: string, label: string | undefined, labelTimestamp?: string): void {
-		for (const flatNode of this.flatNodes) {
-			if (flatNode.node.entry.id === entryId) {
-				flatNode.node.label = label;
-				flatNode.node.labelTimestamp = label ? (labelTimestamp ?? new Date().toISOString()) : undefined;
-				break;
-			}
+		const flatNode = this.entryById.get(entryId);
+		if (flatNode) {
+			flatNode.node.label = label;
+			flatNode.node.labelTimestamp = label ? (labelTimestamp ?? new Date().toISOString()) : undefined;
 		}
 	}
 
@@ -803,7 +843,7 @@ class TreeList implements Component {
 					}
 				} else if (role === "toolResult") {
 					const toolMsg = msg as { toolCallId?: string; toolName?: string };
-					const toolCall = toolMsg.toolCallId ? this.toolCallMap.get(toolMsg.toolCallId) : undefined;
+					const toolCall = toolMsg.toolCallId ? this.lookupToolCall(entry, toolMsg.toolCallId) : undefined;
 					if (toolCall) {
 						result = theme.fg("muted", this.formatToolCall(toolCall.name, toolCall.arguments));
 					} else {
@@ -1133,7 +1173,7 @@ class TreeList implements Component {
 		const selectedId = this.filteredNodes[this.selectedIndex]?.node.entry.id;
 		if (!selectedId) return this.selectedIndex;
 
-		const indexByEntryId = new Map(this.filteredNodes.map((node, i) => [node.node.entry.id, i]));
+		const indexByEntryId = this.filteredIndexById;
 		let currentId: string = selectedId;
 		if (direction === "down") {
 			while (true) {

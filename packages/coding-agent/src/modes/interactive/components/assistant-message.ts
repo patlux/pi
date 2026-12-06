@@ -42,6 +42,10 @@ export class AssistantMessageComponent extends Container {
 	private timestamp?: string;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 	private markdownSlots: MarkdownSlot[] = [];
+	private spacerSlots: Spacer[] = [];
+	private thinkingRegionSlots: Array<{ child: Component; region: MouseRegion }> = [];
+	private hiddenThinkingTextSlots: Array<{ styledLabel: string; outputPad: number; text: Text }> = [];
+	private statusTextSlot?: { styledText: string; outputPad: number; text: Text };
 	private zoneLines?: { source: readonly string[]; lines: string[] };
 
 	constructor(
@@ -74,6 +78,7 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	override invalidate(): void {
+		this.zoneLines = undefined;
 		super.invalidate();
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);
@@ -97,8 +102,11 @@ export class AssistantMessageComponent extends Container {
 
 	setOutputPad(padding: number): void {
 		this.outputPad = padding;
-		// Markdown takes its padding at construction.
+		// Markdown and Text take their padding at construction.
 		this.markdownSlots = [];
+		this.thinkingRegionSlots = [];
+		this.hiddenThinkingTextSlots = [];
+		this.statusTextSlot = undefined;
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);
 		}
@@ -124,8 +132,6 @@ export class AssistantMessageComponent extends Container {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 
-		// Clear content container
-		this.contentContainer.clear();
 		const previousSlots = this.markdownSlots;
 		this.markdownSlots = [];
 		const markdownBlock = (kind: MarkdownSlot["kind"], text: string, create: () => Markdown): Markdown => {
@@ -136,17 +142,31 @@ export class AssistantMessageComponent extends Container {
 			return markdown;
 		};
 
+		const nextChildren: Component[] = [];
+		let spacerIndex = 0;
+		const nextSpacer = (): Spacer => {
+			let spacer = this.spacerSlots[spacerIndex];
+			if (!spacer) {
+				spacer = new Spacer(1);
+				this.spacerSlots[spacerIndex] = spacer;
+			}
+			spacerIndex++;
+			return spacer;
+		};
+
 		// Spacers are added lazily, right before the next visible content block. This puts a blank
 		// line before the first visible block and after each visible thinking run that is followed
 		// by more visible content, while hidden thinking runs without a label contribute nothing.
 		let needsSpacer = true;
 		const addVisibleChild = (child: Component) => {
 			if (needsSpacer) {
-				this.contentContainer.addChild(new Spacer(1));
+				nextChildren.push(nextSpacer());
 				needsSpacer = false;
 			}
-			this.contentContainer.addChild(child);
+			nextChildren.push(child);
 		};
+
+		const hasMarkdownTransformers = this.markdownTransformers.length > 0;
 
 		// Render content in order
 		let thinkingRunIndex = 0;
@@ -161,15 +181,24 @@ export class AssistantMessageComponent extends Container {
 						"text",
 						text,
 						() =>
-							new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
-								transform: createMarkdownTransform(
-									"assistant",
-									() => this.isStreaming,
-									this.markdownTransformers,
-									this.messageId,
-									this.timestamp,
-								),
-							}),
+							new Markdown(
+								text,
+								this.outputPad,
+								0,
+								this.markdownTheme,
+								undefined,
+								hasMarkdownTransformers
+									? {
+											transform: createMarkdownTransform(
+												"assistant",
+												() => this.isStreaming,
+												this.markdownTransformers,
+												this.messageId,
+												this.timestamp,
+											),
+										}
+									: undefined,
+							),
 					),
 				);
 			} else if (content.type === "thinking") {
@@ -196,41 +225,61 @@ export class AssistantMessageComponent extends Container {
 				if (hidden && !this.hiddenThinkingLabel.trim()) {
 					continue;
 				}
-				const thinking = thinkingBlocks.join("\n\n");
-				const thinkingComponent = hidden
-					? new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0)
-					: markdownBlock(
-							"thinking",
-							thinking,
-							() =>
-								new Markdown(
-									thinking,
-									this.outputPad,
-									0,
-									this.markdownTheme,
-									{
-										color: (text: string) => theme.fg("thinkingText", text),
-										italic: true,
-									},
-									{
-										transform: createMarkdownTransform(
-											"assistant-thinking",
-											() => this.isStreaming,
-											this.markdownTransformers,
-											this.messageId,
-											this.timestamp,
-										),
-									},
-								),
-						);
-				addVisibleChild(
-					new MouseRegion(thinkingComponent, (event) => {
+				let thinkingComponent: Component;
+				if (hidden) {
+					const styledLabel = theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel));
+					const existingTextSlot = this.hiddenThinkingTextSlots[runIndex];
+					if (existingTextSlot?.styledLabel === styledLabel && existingTextSlot.outputPad === this.outputPad) {
+						thinkingComponent = existingTextSlot.text;
+					} else {
+						const text = new Text(styledLabel, this.outputPad, 0);
+						this.hiddenThinkingTextSlots[runIndex] = { styledLabel, outputPad: this.outputPad, text };
+						thinkingComponent = text;
+					}
+				} else {
+					const thinking = thinkingBlocks.join("\n\n");
+					thinkingComponent = markdownBlock(
+						"thinking",
+						thinking,
+						() =>
+							new Markdown(
+								thinking,
+								this.outputPad,
+								0,
+								this.markdownTheme,
+								{
+									color: (text: string) => theme.fg("thinkingText", text),
+									italic: true,
+								},
+								hasMarkdownTransformers
+									? {
+											transform: createMarkdownTransform(
+												"assistant-thinking",
+												() => this.isStreaming,
+												this.markdownTransformers,
+												this.messageId,
+												this.timestamp,
+											),
+										}
+									: undefined,
+							),
+					);
+				}
+				const existingRegionSlot = this.thinkingRegionSlots[runIndex];
+				let thinkingRegion: MouseRegion;
+				if (existingRegionSlot?.child === thinkingComponent) {
+					thinkingRegion = existingRegionSlot.region;
+				} else {
+					thinkingRegion = new MouseRegion(thinkingComponent, (event) => {
 						if (event.type !== "click" || event.button !== "left") return undefined;
-						this.thinkingVisibilityOverrides.set(runIndex, !hidden);
+						const currentlyHidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
+						this.thinkingVisibilityOverrides.set(runIndex, !currentlyHidden);
 						if (this.lastMessage) this.updateContent(this.lastMessage);
 						return { handled: true };
-					}),
-				);
+					});
+					this.thinkingRegionSlots[runIndex] = { child: thinkingComponent, region: thinkingRegion };
+				}
+				addVisibleChild(thinkingRegion);
 				// Add spacing only when another visible assistant content block follows.
 				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
 				needsSpacer = true;
@@ -242,23 +291,59 @@ export class AssistantMessageComponent extends Container {
 		// Length stops can happen before a tool call is complete, so surface them here too.
 		const hasToolCalls = message.content.some((c) => c.type === "toolCall");
 		this.hasToolCalls = hasToolCalls;
+		let statusStyledText: string | undefined;
 		if (message.stopReason === "length") {
-			this.contentContainer.addChild(new Spacer(1));
-			this.contentContainer.addChild(
-				new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0),
-			);
+			statusStyledText = theme.fg("error", "Response was truncated before completion.");
 		} else if (!hasToolCalls) {
 			if (message.stopReason === "aborted") {
 				const abortMessage =
 					message.errorMessage && message.errorMessage !== "Request was aborted"
 						? message.errorMessage
 						: "Operation aborted";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
+				statusStyledText = theme.fg("error", abortMessage);
 			} else if (message.stopReason === "error") {
 				const errorMsg = message.errorMessage || "Unknown error";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+				statusStyledText = theme.fg("error", `Error: ${errorMsg}`);
+			}
+		}
+		if (statusStyledText !== undefined) {
+			let statusText: Text;
+			if (this.statusTextSlot?.styledText === statusStyledText && this.statusTextSlot.outputPad === this.outputPad) {
+				statusText = this.statusTextSlot.text;
+			} else {
+				statusText = new Text(statusStyledText, this.outputPad, 0);
+				this.statusTextSlot = { styledText: statusStyledText, outputPad: this.outputPad, text: statusText };
+			}
+			nextChildren.push(nextSpacer());
+			nextChildren.push(statusText);
+		} else {
+			this.statusTextSlot = undefined;
+		}
+
+		if (this.spacerSlots.length > spacerIndex) {
+			this.spacerSlots.length = spacerIndex;
+		}
+		if (this.thinkingRegionSlots.length > thinkingRunIndex) {
+			this.thinkingRegionSlots.length = thinkingRunIndex;
+		}
+		if (this.hiddenThinkingTextSlots.length > thinkingRunIndex) {
+			this.hiddenThinkingTextSlots.length = thinkingRunIndex;
+		}
+
+		const currentChildren = this.contentContainer.children;
+		let childrenChanged = currentChildren.length !== nextChildren.length;
+		if (!childrenChanged) {
+			for (let i = 0; i < nextChildren.length; i++) {
+				if (currentChildren[i] !== nextChildren[i]) {
+					childrenChanged = true;
+					break;
+				}
+			}
+		}
+		if (childrenChanged) {
+			this.contentContainer.clear();
+			for (const child of nextChildren) {
+				this.contentContainer.addChild(child);
 			}
 		}
 	}
