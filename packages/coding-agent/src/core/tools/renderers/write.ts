@@ -105,6 +105,9 @@ function trimTrailingEmptyLines(lines: readonly string[]): string[] {
 	}
 	return lines.slice(0, end);
 }
+const WRITE_COLLAPSED_PREVIEW_LINES = 10;
+const WRITE_COLLAPSED_HIGHLIGHT_ONLY_THRESHOLD = 200;
+
 function formatWriteCall(
 	args: { path?: string; file_path?: string; content?: string } | undefined,
 	options: ToolRenderResultOptions,
@@ -122,15 +125,34 @@ function formatWriteCall(
 		text += `\n\n${theme.fg("error", "[invalid content arg - expected string]")}`;
 	} else if (fileContent) {
 		const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
-		const renderedLines = lang
-			? (cache?.highlightedLines ?? highlighter.highlight(replaceTabs(normalizeDisplayText(fileContent)), lang))
-			: normalizeDisplayText(fileContent).split("\n");
-		const lines = trimTrailingEmptyLines(renderedLines);
-		const totalLines = lines.length;
-		const maxLines = options.expanded ? lines.length : 10;
-		const displayLines = lines.slice(0, maxLines);
-		const remaining = lines.length - maxLines;
-		text += `\n\n${displayLines.map((line) => (lang ? line : theme.fg("toolOutput", replaceTabs(line)))).join("\n")}`;
+		let totalLines: number;
+		let displayLines: string[];
+		if (cache) {
+			const lines = trimTrailingEmptyLines(cache.highlightedLines);
+			totalLines = lines.length;
+			const maxLines = options.expanded ? lines.length : WRITE_COLLAPSED_PREVIEW_LINES;
+			displayLines = lines.slice(0, maxLines);
+		} else {
+			const normalizedLines = trimTrailingEmptyLines(normalizeDisplayText(fileContent).split("\n"));
+			totalLines = normalizedLines.length;
+			const maxLines = options.expanded ? totalLines : WRITE_COLLAPSED_PREVIEW_LINES;
+			if (lang) {
+				if (!options.expanded && totalLines > WRITE_COLLAPSED_HIGHLIGHT_ONLY_THRESHOLD) {
+					const previewSource = replaceTabs(normalizedLines.slice(0, maxLines).join("\n"));
+					displayLines = highlighter.highlight(previewSource, lang).slice(0, maxLines);
+				} else {
+					const highlighted = trimTrailingEmptyLines(
+						highlighter.highlight(replaceTabs(normalizeDisplayText(fileContent)), lang),
+					);
+					totalLines = highlighted.length;
+					displayLines = highlighted.slice(0, options.expanded ? highlighted.length : maxLines);
+				}
+			} else {
+				displayLines = normalizedLines.slice(0, maxLines).map((line) => theme.fg("toolOutput", replaceTabs(line)));
+			}
+		}
+		const remaining = totalLines - displayLines.length;
+		text += `\n\n${displayLines.join("\n")}`;
 		if (remaining > 0) {
 			text += `${theme.fg("muted", `\n... (${remaining} more lines, ${totalLines} total,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 		}
@@ -155,6 +177,17 @@ function formatWriteResult(
 	return `\n${theme.fg("error", output)}`;
 }
 
+function exceedsLineThreshold(text: string, threshold: number): boolean {
+	let lines = 1;
+	let index = text.indexOf("\n");
+	while (index !== -1) {
+		lines++;
+		if (lines > threshold) return true;
+		index = text.indexOf("\n", index + 1);
+	}
+	return false;
+}
+
 export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
 	renderCall(args, theme, context) {
 		const renderArgs = args as { path?: string; file_path?: string; content?: string } | undefined;
@@ -162,8 +195,12 @@ export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rend
 		const fileContent = str(renderArgs?.content);
 		const component =
 			(context.lastComponent as WriteCallRenderComponent | undefined) ?? new WriteCallRenderComponent();
+		const skipFullCache =
+			fileContent !== null &&
+			!context.expanded &&
+			exceedsLineThreshold(fileContent, WRITE_COLLAPSED_HIGHLIGHT_ONLY_THRESHOLD);
 		component.cache =
-			fileContent !== null && !context.argsComplete
+			fileContent !== null && !context.argsComplete && !skipFullCache
 				? updateWriteHighlightCacheIncremental(component.cache, rawPath, fileContent, component.highlighter)
 				: undefined;
 		component.setText(

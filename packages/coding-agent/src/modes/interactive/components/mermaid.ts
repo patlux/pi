@@ -1,10 +1,21 @@
 import { getCapabilities, Marked, type Token } from "@earendil-works/pi-tui";
-import { type AnsiTheme, type MermaidArt, render, toAnsi } from "lovely-mermaid";
+import type { AnsiTheme, MermaidArt } from "lovely-mermaid";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../../../core/settings-manager.ts";
 import type { Theme, ThemeColor } from "../theme/theme.ts";
+import { loadLovelyMermaid } from "./mermaid-loader.cjs";
 
-const markdownParser = new Marked();
+let lovelyMermaidModule: typeof import("lovely-mermaid") | undefined;
+function getLovelyMermaid(): typeof import("lovely-mermaid") {
+	lovelyMermaidModule ??= loadLovelyMermaid();
+	return lovelyMermaidModule;
+}
+
+let markdownParser: Marked | undefined;
+function getMarkdownParser(): Marked {
+	markdownParser ??= new Marked();
+	return markdownParser;
+}
 
 type MermaidTheme = Pick<Theme, "fg" | "getFgAnsi">;
 
@@ -59,7 +70,7 @@ function themedLines(art: MermaidArt, theme: MermaidTheme): string[] {
 			}),
 		),
 	};
-	return toAnsi(displayArt, ansiTheme);
+	return getLovelyMermaid().toAnsi(displayArt, ansiTheme);
 }
 
 /** Create a transformer that replaces top-level Mermaid code blocks with Unicode terminal diagrams. */
@@ -74,12 +85,16 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 		) {
 			return markdown;
 		}
+		// Fast exit: avoid re-lexing every message/streaming delta when no mermaid fence can exist.
+		if (!/mermaid/i.test(markdown)) {
+			return markdown;
+		}
 
-		return markdownParser
+		return getMarkdownParser()
 			.lexer(markdown)
 			.map((token) => {
 				if (!isMermaid(token)) return token.raw;
-				const art = render(token.text);
+				const art = getLovelyMermaid().render(token.text);
 				if (!art) return token.raw;
 				const withWarning = (warning: string) => {
 					const styledWarning = options.theme ? options.theme.fg("warning", warning) : warning;

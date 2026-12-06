@@ -21,6 +21,7 @@ import { theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
+const EMPTY_LINES: readonly string[] = [];
 
 export interface ToolExecutionOptions {
 	showImages?: boolean;
@@ -34,6 +35,12 @@ export class ToolExecutionComponent extends Container {
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	private cachedSelfRender?: {
+		width: number;
+		contentLines: readonly string[];
+		imageParts: readonly (readonly string[])[];
+		lines: readonly string[];
+	};
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
@@ -203,7 +210,13 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		this.result = result;
+		// Retain only display-relevant fields; drop programmatic payloads such as structuredContent.
+		this.result = {
+			content: result.content,
+			details: result.details,
+			isError: result.isError,
+			durationMs: result.durationMs,
+		};
 		this.isPartial = isPartial;
 		this.updateDisplay();
 	}
@@ -229,6 +242,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override invalidate(): void {
+		this.cachedSelfRender = undefined;
 		super.invalidate();
 		this.updateDisplay();
 	}
@@ -236,14 +250,33 @@ export class ToolExecutionComponent extends Container {
 	override render(width: number): readonly string[] {
 		if (this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
-			return [];
+			return EMPTY_LINES;
 		}
 
 		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
-				return [];
+				return EMPTY_LINES;
+			}
+
+			const imageParts: Array<readonly string[]> = [];
+			for (let i = 0; i < this.imageComponents.length; i++) {
+				const spacer = this.imageSpacers[i];
+				if (spacer) imageParts.push(spacer.render(width));
+				const imageComponent = this.imageComponents[i];
+				if (imageComponent) imageParts.push(imageComponent.render(width));
+			}
+
+			const cached = this.cachedSelfRender;
+			if (
+				cached &&
+				cached.width === width &&
+				cached.contentLines === contentLines &&
+				cached.imageParts.length === imageParts.length &&
+				cached.imageParts.every((part, i) => part === imageParts[i])
+			) {
+				return cached.lines;
 			}
 
 			const lines: string[] = [];
@@ -252,16 +285,10 @@ export class ToolExecutionComponent extends Container {
 				// Append in a loop: spreading hundreds of thousands of wrapped lines exceeds V8's argument limit.
 				for (const line of contentLines) lines.push(line);
 			}
-			for (let i = 0; i < this.imageComponents.length; i++) {
-				const spacer = this.imageSpacers[i];
-				if (spacer) {
-					lines.push(...spacer.render(width));
-				}
-				const imageComponent = this.imageComponents[i];
-				if (imageComponent) {
-					lines.push(...imageComponent.render(width));
-				}
+			for (const part of imageParts) {
+				for (const line of part) lines.push(line);
 			}
+			this.cachedSelfRender = { width, contentLines, imageParts, lines };
 			return lines;
 		}
 
@@ -280,6 +307,7 @@ export class ToolExecutionComponent extends Container {
 
 	private updateDisplay(): void {
 		this.argsPending = false;
+		this.cachedSelfRender = undefined;
 		const bgFn = this.isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)
 			: this.result?.isError

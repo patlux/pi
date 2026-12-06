@@ -659,7 +659,7 @@ export const theme: Theme = new Proxy({} as Theme, {
 });
 
 /** The theme instance behind the `theme` proxy, whose own identity never changes. */
-function getGlobalTheme(): Theme | undefined {
+export function getGlobalTheme(): Theme | undefined {
 	return (globalThis as Record<symbol, Theme | undefined>)[THEME_KEY];
 }
 

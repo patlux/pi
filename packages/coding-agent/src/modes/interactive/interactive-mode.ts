@@ -15,6 +15,7 @@ import {
 	isRetryableAssistantError,
 	type Message,
 	type Model,
+	type ToolCall,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
 import type {
@@ -35,6 +36,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	clearImageCache,
 	type DefaultTextStyle,
 	fuzzyFilter,
 	getCapabilities,
@@ -81,7 +83,7 @@ import {
 	type CacheMiss,
 	collectCacheMisses,
 	computeCacheWaste,
-	detectCacheMiss,
+	detectCacheMissReverse,
 } from "../../core/cache-stats.ts";
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
 import { type CrashRecord, findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
@@ -148,7 +150,6 @@ import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { stripBom } from "../../utils/text.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
-import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
@@ -2449,6 +2450,12 @@ export class InteractiveMode {
 		return true;
 	}
 
+	private releaseTransientMemory(): void {
+		clearImageCache();
+		const runtime = globalThis as { Bun?: { gc?: (sync?: boolean) => void } };
+		runtime.Bun?.gc?.(false);
+	}
+
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
 		this.chatContainer.clear();
@@ -2458,6 +2465,7 @@ export class InteractiveMode {
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
+		this.releaseTransientMemory();
 		this.renderInitialMessages();
 	}
 
@@ -3655,6 +3663,31 @@ export class InteractiveMode {
 		});
 	}
 
+	private syncStreamingToolCall(content: ToolCall): boolean {
+		const existing = this.pendingTools.get(content.id);
+		if (existing) {
+			existing.updateArgs(content.arguments);
+			return false;
+		}
+		const component = new ToolExecutionComponent(
+			content.name,
+			content.id,
+			content.arguments,
+			{
+				showImages: this.settingsManager.getShowImages(),
+				imageWidthCells: this.settingsManager.getImageWidthCells(),
+				outputPad: this.outputPad,
+			},
+			this.getRegisteredToolDefinition(content.name),
+			this.ui,
+			this.sessionManager.getCwd(),
+		);
+		component.setExpanded(this.toolOutputExpanded);
+		this.chatContainer.addChild(component);
+		this.pendingTools.set(content.id, component);
+		return true;
+	}
+
 	private async handleEvent(event: AgentSessionEvent): Promise<void> {
 		if (!this.isInitialized) {
 			await this.init();
@@ -3780,31 +3813,34 @@ export class InteractiveMode {
 			case "message_update":
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
-					this.streamingComponent.updateContent(this.streamingMessage, true);
-
-					for (const content of this.streamingMessage.content) {
-						if (content.type === "toolCall") {
-							if (!this.pendingTools.has(content.id)) {
-								const component = new ToolExecutionComponent(
-									content.name,
-									content.id,
-									content.arguments,
-									{
-										showImages: this.settingsManager.getShowImages(),
-										imageWidthCells: this.settingsManager.getImageWidthCells(),
-										outputPad: this.outputPad,
-									},
-									this.getRegisteredToolDefinition(content.name),
-									this.ui,
-									this.sessionManager.getCwd(),
-								);
-								component.setExpanded(this.toolOutputExpanded);
-								this.chatContainer.addChild(component);
-								this.pendingTools.set(content.id, component);
-							} else {
-								const component = this.pendingTools.get(content.id);
-								if (component) {
-									component.updateArgs(content.arguments);
+					const streamEvent = event.assistantMessageEvent;
+					if (streamEvent?.type === "toolcall_delta") {
+						const content = this.streamingMessage.content[streamEvent.contentIndex];
+						if (content?.type === "toolCall") {
+							const created = this.syncStreamingToolCall(content);
+							if (created) {
+								this.streamingComponent.updateContent(this.streamingMessage, true);
+							}
+						}
+					} else {
+						this.streamingComponent.updateContent(this.streamingMessage, true);
+						if (streamEvent?.type === "toolcall_start" || streamEvent?.type === "toolcall_end") {
+							const content = this.streamingMessage.content[streamEvent.contentIndex];
+							if (content?.type === "toolCall") {
+								this.syncStreamingToolCall(content);
+							}
+						} else if (
+							!streamEvent ||
+							(streamEvent.type !== "text_start" &&
+								streamEvent.type !== "text_delta" &&
+								streamEvent.type !== "text_end" &&
+								streamEvent.type !== "thinking_start" &&
+								streamEvent.type !== "thinking_delta" &&
+								streamEvent.type !== "thinking_end")
+						) {
+							for (const content of this.streamingMessage.content) {
+								if (content.type === "toolCall") {
+									this.syncStreamingToolCall(content);
 								}
 							}
 						}
@@ -3889,7 +3925,10 @@ export class InteractiveMode {
 			case "tool_execution_update": {
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
-					component.updateResult({ ...event.partialResult, isError: false }, true);
+					component.updateResult(
+						{ content: event.partialResult.content, details: event.partialResult.details, isError: false },
+						true,
+					);
 					this.ui.requestRender();
 				}
 				break;
@@ -3899,7 +3938,12 @@ export class InteractiveMode {
 				if (event.isError) this.maybeShowInstallChangeWarning();
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
-					component.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+					component.updateResult({
+						content: event.result.content,
+						details: event.result.details,
+						isError: event.isError,
+						durationMs: event.durationMs,
+					});
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
 				}
@@ -3969,6 +4013,7 @@ export class InteractiveMode {
 						throw new Error("Completed compaction is missing from the session context");
 					}
 					this.chatContainer.clear();
+					this.releaseTransientMemory();
 					// The latest compaction is prepended for model context; append it below at its chronological position.
 					this.renderSessionEntries(entries.slice(1));
 					this.addMessageToChat(
@@ -4489,7 +4534,11 @@ export class InteractiveMode {
 		if (!this.settingsManager.getNotices().cacheMisses) return;
 
 		// Entries don't contain `message` yet: message_end fires before persistence.
-		const miss = detectCacheMiss(this.sessionManager.getEntries(), message, this.session.modelRuntime);
+		const miss = detectCacheMissReverse(
+			(visit) => this.sessionManager.forEachEntryReverse(visit),
+			message,
+			this.session.modelRuntime,
+		);
 		if (miss) this.addCacheMissNotice(miss);
 	}
 
@@ -6987,6 +7036,7 @@ export class InteractiveMode {
 	}
 
 	private async handleBugCommand(hint: string | undefined): Promise<void> {
+		const { reportBug } = await import("./bug-report.ts");
 		await reportBug(
 			{
 				session: this.session,
