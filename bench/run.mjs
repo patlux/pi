@@ -177,7 +177,7 @@ async function runWorker(rootArg, workload, fixturesJson) {
 	if (workload === "B2_resume_session_list") {
 		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
 		const resumeDir = fixtures.resumeDir;
-		const cwd = "/workspace/synthetic-project";
+		const cwd = fixtures.workspaceDir ?? "/workspace/synthetic-project";
 
 		const cpu0 = process.cpuUsage();
 		const t0 = performance.now();

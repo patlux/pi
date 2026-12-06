@@ -114,14 +114,14 @@ const manifestPath = path.join(opts.fixturesDir, `manifest-${opts.sessionMb}mb-$
 
 const extraEnv = opts.mimallocPurgeZero ? { MIMALLOC_PURGE_DELAY: "0" } : {};
 
-// 2. Run interleaved rounds so thermal/OS drift affects baseline and candidate equally.
+// 2. Interleave baseline and candidate per workload so host load affects both equally.
 const baseBuckets = Object.fromEntries(workloads.map((w) => [w, []]));
 const candBuckets = Object.fromEntries(workloads.map((w) => [w, []]));
 
-for (let r = 0; r < opts.runs; r++) {
-	const baseRun = runSuite(runtimeBin, opts.baseline, manifestPath, workloads, extraEnv);
-	const candRun = runSuite(runtimeBin, opts.candidate, manifestPath, workloads, extraEnv);
-	for (const w of workloads) {
+for (const w of workloads) {
+	for (let r = 0; r < opts.runs; r++) {
+		const baseRun = runSuite(runtimeBin, opts.baseline, manifestPath, [w], extraEnv);
+		const candRun = runSuite(runtimeBin, opts.candidate, manifestPath, [w], extraEnv);
 		baseBuckets[w].push(baseRun[w]);
 		candBuckets[w].push(candRun[w]);
 	}
@@ -214,42 +214,42 @@ const rows = [
 	],
 	summary.B4_markdown_stream_long && [
 		"**B4** Streaming Markdown (120 deltas)",
-		"Render time",
-		`${summary.B4_markdown_stream_long.baseline.totalMs} ms`,
-		`**${summary.B4_markdown_stream_long.candidate.totalMs} ms**`,
-		ratioStr(summary.B4_markdown_stream_long.baseline.totalMs, summary.B4_markdown_stream_long.candidate.totalMs),
+		"CPU time",
+		`${summary.B4_markdown_stream_long.baseline.cpuMs} ms`,
+		`**${summary.B4_markdown_stream_long.candidate.cpuMs} ms**`,
+		ratioStr(summary.B4_markdown_stream_long.baseline.cpuMs, summary.B4_markdown_stream_long.candidate.cpuMs),
 		`\`${summary.B4_markdown_stream_long.eqHash}\``,
 	],
 	summary.B5_tui_utils_hotpath && [
 		"**B5** TUI ANSI/width/wrap hot paths",
-		"Loop time",
-		`${summary.B5_tui_utils_hotpath.baseline.totalMs} ms`,
-		`**${summary.B5_tui_utils_hotpath.candidate.totalMs} ms**`,
-		ratioStr(summary.B5_tui_utils_hotpath.baseline.totalMs, summary.B5_tui_utils_hotpath.candidate.totalMs),
+		"CPU time",
+		`${summary.B5_tui_utils_hotpath.baseline.cpuMs} ms`,
+		`**${summary.B5_tui_utils_hotpath.candidate.cpuMs} ms**`,
+		ratioStr(summary.B5_tui_utils_hotpath.baseline.cpuMs, summary.B5_tui_utils_hotpath.candidate.cpuMs),
 		`\`${summary.B5_tui_utils_hotpath.eqHash}\``,
 	],
 	summary.B6_tree_selector_25k && [
 		"**B6** `/tree` open + 20 nav steps (25k entries)",
-		"Total time",
-		`${summary.B6_tree_selector_25k.baseline.totalMs} ms`,
-		`**${summary.B6_tree_selector_25k.candidate.totalMs} ms**`,
-		ratioStr(summary.B6_tree_selector_25k.baseline.totalMs, summary.B6_tree_selector_25k.candidate.totalMs),
+		"CPU time",
+		`${summary.B6_tree_selector_25k.baseline.cpuMs} ms`,
+		`**${summary.B6_tree_selector_25k.candidate.cpuMs} ms**`,
+		ratioStr(summary.B6_tree_selector_25k.baseline.cpuMs, summary.B6_tree_selector_25k.candidate.cpuMs),
 		`\`${summary.B6_tree_selector_25k.eqHash}\``,
 	],
 	summary.B7_turn_loop_25k && [
 		"**B7** 25k-entry turn loop (×100 + 500 footers)",
-		"Total time",
-		`${summary.B7_turn_loop_25k.baseline.totalMs} ms`,
-		`**${summary.B7_turn_loop_25k.candidate.totalMs} ms**`,
-		ratioStr(summary.B7_turn_loop_25k.baseline.totalMs, summary.B7_turn_loop_25k.candidate.totalMs),
+		"CPU time",
+		`${summary.B7_turn_loop_25k.baseline.cpuMs} ms`,
+		`**${summary.B7_turn_loop_25k.candidate.cpuMs} ms**`,
+		ratioStr(summary.B7_turn_loop_25k.baseline.cpuMs, summary.B7_turn_loop_25k.candidate.cpuMs),
 		`\`${summary.B7_turn_loop_25k.eqHash}\``,
 	],
 	summary.B8_startup_and_highlight && [
 		"**B8** Idle startup + `loadAllHighlightLanguages()`",
-		"Startup time",
-		`${summary.B8_startup_and_highlight.baseline.startupMs} ms`,
-		`**${summary.B8_startup_and_highlight.candidate.startupMs} ms**`,
-		ratioStr(summary.B8_startup_and_highlight.baseline.startupMs, summary.B8_startup_and_highlight.candidate.startupMs),
+		"CPU time",
+		`${summary.B8_startup_and_highlight.baseline.cpuMs} ms`,
+		`**${summary.B8_startup_and_highlight.candidate.cpuMs} ms**`,
+		ratioStr(summary.B8_startup_and_highlight.baseline.cpuMs, summary.B8_startup_and_highlight.candidate.cpuMs),
 		`\`${summary.B8_startup_and_highlight.eqHash}\``,
 	],
 	summary.B8_startup_and_highlight && [
