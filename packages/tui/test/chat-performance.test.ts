@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { Box } from "../src/components/box.ts";
 import { clearImageCache, Image, setImageTranscoder } from "../src/components/image.ts";
 import { Markdown } from "../src/components/markdown.ts";
 import { Spacer } from "../src/components/spacer.ts";
@@ -211,6 +212,83 @@ describe("TUI chat performance", () => {
 		assert.strictEqual(tui.fullRedraws, 1);
 		assert.ok(term.getViewport().join("\n").includes("streaming v3"));
 		tui.stop();
+	});
+
+	it("renderChildLines preserves exact lines when a nested container updates inside a multi-child container", () => {
+		const chat = new Container();
+
+		const assistant = new Container();
+		assistant.addChild(new Spacer(1));
+		assistant.addChild(new Text("Thinking...", 1, 0));
+		chat.addChild(assistant);
+
+		const tool = new Container();
+		tool.addChild(new Spacer(1));
+		const box = new Box(1, 1, (s) => `[PENDING]${s}[/PENDING]`);
+		const toolCall = new Text("plan Update plan (5/5 done)", 0, 0);
+		const toolResult = new Text("Running...\nline 2", 0, 0);
+		box.addChild(toolCall);
+		box.addChild(toolResult);
+		tool.addChild(box);
+		chat.addChild(tool);
+
+		const assertMatchesFresh = () => {
+			const incremental = chat.render(48);
+			const fresh = new Container();
+			for (const child of chat.children) fresh.addChild(child);
+			const expected = fresh.render(48);
+			assert.deepStrictEqual(incremental, expected);
+			return incremental;
+		};
+
+		// Frame 1: pending tool with streaming result.
+		assertMatchesFresh();
+
+		// Frame 2: tool completes (result clears, bg switches pending -> success).
+		// Inner tool Container has unchangedPrefixLines = 1 (its Spacer(1)) while firstDiff > 0 in chat.
+		box.removeChild(toolResult);
+		box.setBgFn((s) => `[GREEN]${s}[/GREEN]`);
+		const f2 = assertMatchesFresh();
+		assert.strictEqual(getChildLinesPrefixMeta(f2)?.unchangedPrefixLines, 3);
+
+		// Frame 3: subsequent entry (e.g. chat-timestamp) appended after the tool box.
+		// Bottom green padding of the tool box must remain intact.
+		const timestamp = new Container();
+		timestamp.addChild(new Spacer(1));
+		timestamp.addChild(new Text("Mo 07.12. 11:25 · Pi", 1, 0));
+		chat.addChild(timestamp);
+		const f3 = assertMatchesFresh();
+		const greenRows = f3.filter((line) => line.startsWith("[GREEN]"));
+		assert.strictEqual(greenRows.length, 3);
+
+		// Multi-line unchanged prefix inside a nested container (K > 1) at index 0 and index > 0.
+		const outer = new Container();
+		const nested = new Container();
+		nested.addChild(new Text("lead 1", 0, 0));
+		nested.addChild(new Text("lead 2", 0, 0));
+		const mutable = new Text("tail v1", 0, 0);
+		nested.addChild(mutable);
+		const footer = new Text("footer", 0, 0);
+		outer.addChild(nested);
+		outer.addChild(footer);
+
+		const o1 = outer.render(40);
+		assert.strictEqual(o1.length, 4);
+
+		mutable.setText("tail v2\ntail v2b");
+		const o2 = outer.render(40);
+		const o2Fresh = new Container();
+		o2Fresh.addChild(nested);
+		o2Fresh.addChild(footer);
+		assert.deepStrictEqual(o2, o2Fresh.render(40));
+		assert.strictEqual(getChildLinesPrefixMeta(o2)?.unchangedPrefixLines, 2);
+
+		// Appending another child after a multi-line nested update must keep every tail line intact.
+		const extra = new Text("after", 0, 0);
+		outer.addChild(extra);
+		const o3 = outer.render(40);
+		o2Fresh.addChild(extra);
+		assert.deepStrictEqual(o3, o2Fresh.render(40));
 	});
 
 	it("Markdown incremental sealed-prefix lexing matches fresh lexing across streaming edge cases", () => {
