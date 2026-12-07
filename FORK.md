@@ -23,7 +23,7 @@
 
 ## Regression coverage
 
-- `packages/tui/test/chat-performance.test.ts` (11 tests)
+- `packages/tui/test/chat-performance.test.ts` (12 tests)
 - `packages/coding-agent/test/chat-performance.test.ts` (14 tests)
 - `scripts/smoke-test-fork-binary.mjs` (verifies lazy HTML export with cold-entry rehydration, RPC cold-session open, and embedded syntax highlighting in compiled standalone binaries and bundled Node CLI)
 - Full upstream test suites: `packages/tui`, `packages/ai`, `packages/coding-agent`, `test:scripts`, plus `npm run check` (`biome`, pinned deps, runtime deps, ts-imports, entry-graphs, install-lock, `tsc --noEmit`, browser smoke).
@@ -34,4 +34,4 @@
 2. Create a clean worktree from the new upstream tag and cherry-pick or rebase the fork commits in order (`perf(tui)`, `perf(coding-agent)` session engine, `perf(coding-agent)` UI/lazy loading, Phase 4/5 optimizations, `chore` workflows/docs/bench).
 3. Drop any commit or hunk that upstream has already adopted.
 4. Run `npm ci --ignore-scripts`, `npm run build`, `npm run check`, the full test suites, and `node bench/compare.mjs --baseline <upstream> --candidate .` to confirm all 12 SHA-256 hashes still match.
-5. Tag as `v<upstream-version>-perf.<n>` (e.g. `v1.8.0-perf.3`) to trigger GitHub release binaries and Nix flake verification.
+5. Tag as `v<upstream-version>-perf.<n>` (e.g. `v1.8.0-perf.4`) to trigger GitHub release binaries and Nix flake verification.
