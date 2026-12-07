@@ -585,6 +585,189 @@ async function runWorker(rootArg, workload, fixturesJson) {
 		}
 	}
 
+	if (workload === "B9_cli_version") {
+		const cliPath = path.join(paths.agent, "cli.js");
+		const env = {
+			...process.env,
+			PI_OFFLINE: "1",
+			PI_TELEMETRY: "0",
+			PI_SKIP_VERSION_CHECK: "1",
+			NODE_PATH: paths.nodeModules,
+		};
+		// Warmup once, then take median of 5 cold subprocess spawns.
+		execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8", env });
+		const times = [];
+		let out = "";
+		for (let i = 0; i < 5; i++) {
+			const t0 = performance.now();
+			out = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8", env }).trim();
+			times.push(+(performance.now() - t0).toFixed(2));
+		}
+		times.sort((a, b) => a - b);
+		return {
+			workload,
+			medianMs: times[Math.floor(times.length / 2)],
+			eqHash: sha256(out),
+		};
+	}
+
+	if (workload === "B10_json_repair") {
+		const { parseStreamingJson } = await importFrom(path.join(paths.ai, "utils/json-parse.js"));
+		const bigCode = Array.from(
+			{ length: 120 },
+			(_, i) =>
+				`export function handler_${i}(input: string): string { return input.replace("\\\\n", "\\n") + "_${i}"; }`,
+		).join("\n");
+		const full = JSON.stringify({
+			path: "packages/coding-agent/src/core/session-manager.ts",
+			content: bigCode,
+			metadata: { lines: 120, tags: ["perf", "streaming", "repair"], nested: { ok: true, rev: 5 } },
+		});
+		const step = Math.max(1, Math.floor(full.length / 2000));
+		const slices = [];
+		for (let len = 1; len <= full.length && slices.length < 2000; len += step) {
+			slices.push(full.slice(0, len));
+		}
+		slices.push(full);
+
+		parseStreamingJson(slices[slices.length - 1]);
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const hasher = createHash("sha256");
+		for (const s of slices) {
+			const parsed = parseStreamingJson(s);
+			hasher.update(JSON.stringify(parsed));
+			hasher.update("\n");
+		}
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+		return {
+			workload,
+			totalMs: +totalMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			eqHash: hasher.digest("hex").slice(0, 16),
+		};
+	}
+
+	if (workload === "B11_highlight_stream") {
+		const { highlight } = await importFrom(path.join(paths.agent, "utils/syntax-highlight.js"));
+		const theme = {
+			keyword: (s) => `<k>${s}</k>`,
+			attr: (s) => `<a>${s}</a>`,
+			string: (s) => `<s>${s}</s>`,
+			number: (s) => `<n>${s}</n>`,
+			comment: (s) => `<c>${s}</c>`,
+			built_in: (s) => `<b>${s}</b>`,
+		};
+		const lines = [];
+		for (let i = 0; i < 400; i++) {
+			lines.push(
+				`// Line ${i} comment`,
+				`export async function processChunk_${i}(buf: Uint8Array, limit = ${i * 16}): Promise<number> {`,
+				`  const label = "chunk_${i}_ok";`,
+				`  return buf.byteLength > limit ? label.length : ${i};`,
+				"}",
+			);
+		}
+		const baseLines = lines.slice(0, 400);
+		const snapshots = [];
+		for (let n = 2; n <= 400; n += 2) {
+			snapshots.push(baseLines.slice(0, n).join("\n"));
+		}
+
+		highlight("export const x = 1;", { language: "typescript", theme });
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		let lastOut = "";
+		let totalChars = 0;
+		for (const snap of snapshots) {
+			lastOut = highlight(snap, { language: "typescript", theme });
+			totalChars += lastOut.length;
+		}
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+		return {
+			workload,
+			totalMs: +totalMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			eqHash: sha256(`${totalChars}|${lastOut}`),
+		};
+	}
+
+	if (workload === "B12_fuzzy_and_diff") {
+		const { fuzzyFilter } = await importFrom(path.join(paths.tui, "fuzzy.js"));
+		const { generateDiffString } = await importFrom(path.join(paths.agent, "core/tools/edit-diff.js"));
+
+		const dirs = [
+			"packages/coding-agent/src/core",
+			"packages/tui/src/components",
+			"packages/ai/src/providers",
+			"scripts",
+			"test",
+		];
+		const items = Array.from({ length: 5000 }, (_, i) => ({
+			id: i,
+			path: `${dirs[i % dirs.length]}/module_${Math.floor(i / 5)}/session_handler_${i}.ts`,
+		}));
+		const queries = [
+			"seshan",
+			"tui comp",
+			"ai prov",
+			"mod 42",
+			"core/ses",
+			"script",
+			"test/mod",
+			"handler 99",
+			"coding agent",
+			"pak tui",
+			"s_h_12",
+			"prov mod",
+			"ts",
+			"404",
+			"core/m",
+			"comp/m",
+			"ai/p",
+			"han_3",
+			"ses 25",
+			"mod_88",
+		];
+
+		const oldLines = Array.from({ length: 400 }, (_, i) => `const value_${i} = computeMetric(${i}, "baseline_${i}");`);
+		const newLines = oldLines.map((line, i) =>
+			i % 25 === 0 ? `const value_${i} = computeFastMetric(${i}, "optimized_${i}", true);` : line,
+		);
+		const oldText = oldLines.join("\n");
+		const newText = newLines.join("\n");
+
+		fuzzyFilter(items.slice(0, 100), "ses", (x) => x.path);
+		generateDiffString(oldText, newText);
+
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const hasher = createHash("sha256");
+		for (const q of queries) {
+			const matched = fuzzyFilter(items, q, (x) => x.path);
+			hasher.update(`${q}:${matched.length}:${matched.slice(0, 5).map((m) => m.path).join(",")}\n`);
+		}
+		let lastDiff = "";
+		for (let i = 0; i < 25; i++) {
+			const res = generateDiffString(oldText, newText);
+			lastDiff = res.diff;
+		}
+		hasher.update(lastDiff);
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+		return {
+			workload,
+			totalMs: +totalMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			eqHash: hasher.digest("hex").slice(0, 16),
+		};
+	}
+
 	throw new Error(`Unknown workload: ${workload}`);
 }
 
@@ -597,6 +780,10 @@ export const ALL_WORKLOADS = [
 	"B6_tree_selector_25k",
 	"B7_turn_loop_25k",
 	"B8_startup_and_highlight",
+	"B9_cli_version",
+	"B10_json_repair",
+	"B11_highlight_stream",
+	"B12_fuzzy_and_diff",
 ];
 
 if (process.argv[2] === "--worker") {
