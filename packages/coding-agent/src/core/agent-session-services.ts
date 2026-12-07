@@ -137,13 +137,6 @@ export async function createAgentSessionServices(
 ): Promise<AgentSessionServices> {
 	const cwd = resolvePath(options.cwd);
 	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getAgentDir();
-	const modelRuntime =
-		options.modelRuntime ??
-		(await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-			signal: options.modelRuntimeSignal,
-		}));
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
 	const resourceLoader = new DefaultResourceLoader({
 		...(options.resourceLoaderOptions ?? {}),
@@ -151,7 +144,24 @@ export async function createAgentSessionServices(
 		agentDir,
 		settingsManager,
 	});
-	await resourceLoader.reload(options.resourceLoaderReloadOptions);
+	const createModelRuntime = () =>
+		options.modelRuntime
+			? Promise.resolve(options.modelRuntime)
+			: ModelRuntime.create({
+					authPath: join(agentDir, "auth.json"),
+					modelsPath: join(agentDir, "models.json"),
+					signal: options.modelRuntimeSignal,
+				});
+	let modelRuntime: ModelRuntime;
+	if (options.resourceLoaderReloadOptions?.resolveProjectTrust) {
+		modelRuntime = await createModelRuntime();
+		await resourceLoader.reload(options.resourceLoaderReloadOptions);
+	} else {
+		[modelRuntime] = await Promise.all([
+			createModelRuntime(),
+			resourceLoader.reload(options.resourceLoaderReloadOptions),
+		]);
+	}
 
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
 	const extensionsResult = resourceLoader.getExtensions();

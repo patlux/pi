@@ -11,32 +11,11 @@ import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/
 import chalk from "chalk";
 import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
-import {
-	type AuthCheckResult,
-	checkProviderAuth,
-	createAuthCheckModelRuntime,
-	getProviderCredential,
-} from "./cli/auth-check.ts";
-import {
-	type AuthCommand,
-	AuthCommandError,
-	getAuthCommandName,
-	getAuthCommandUsage,
-	isAuthCommandHelp,
-	parseAuthCommand,
-	printAuthCommandHelp,
-	validateAuthCommandArgs,
-} from "./cli/auth-command.ts";
-import { runAuthLogin } from "./cli/auth-login.ts";
-import { runAuthLogout } from "./cli/auth-logout.ts";
-import { createProcessLoginTerminal } from "./cli/auth-terminal.ts";
-import { resolveCredentialForPrint } from "./cli/credential-print.ts";
+import type { AuthCheckResult } from "./cli/auth-check.ts";
+import type { AuthCommand } from "./cli/auth-command.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
-import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
-import { selectSession } from "./cli/session-picker.ts";
-import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
 import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
 import {
@@ -69,10 +48,8 @@ import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
-import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
-import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
-import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
+import { validateThemeJson } from "./modes/interactive/theme/theme-validator.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
@@ -135,6 +112,10 @@ async function runAuthLoginCommand(args: string[]): Promise<number> {
 	configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 	const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal: AbortSignal.timeout(15_000) });
 
+	const [{ runAuthLogin }, { createProcessLoginTerminal }] = await Promise.all([
+		import("./cli/auth-login.ts"),
+		import("./cli/auth-terminal.ts"),
+	]);
 	const controller = new AbortController();
 	const interrupt = () => controller.abort();
 	process.on("SIGINT", interrupt);
@@ -154,7 +135,10 @@ async function runAuthLoginCommand(args: string[]): Promise<number> {
 
 async function runAuthLogoutCommand(args: string[]): Promise<number> {
 	const signal = AbortSignal.timeout(15_000);
-	const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal });
+	const [modelRuntime, { runAuthLogout }] = await Promise.all([
+		ModelRuntime.create({ allowModelNetwork: false, signal }),
+		import("./cli/auth-logout.ts"),
+	]);
 	return runAuthLogout(args, {
 		modelRuntime,
 		terminal: { write: (line) => console.log(line), error: (line) => console.error(line) },
@@ -163,16 +147,28 @@ async function runAuthLogoutCommand(args: string[]): Promise<number> {
 }
 
 async function runAuthCommand(args: string[]): Promise<boolean> {
+	if (args[0] !== "auth") {
+		return false;
+	}
+	const {
+		AuthCommandError,
+		getAuthCommandName,
+		getAuthCommandUsage,
+		isAuthCommandHelp,
+		parseAuthCommand,
+		printAuthCommandHelp,
+		validateAuthCommandArgs,
+	} = await import("./cli/auth-command.ts");
 	if (isAuthCommandHelp(args)) {
 		printAuthCommandHelp();
 		return true;
 	}
-	if (args[0] === "auth" && args[1] === "login") {
+	if (args[1] === "login") {
 		// main() already applied --offline.
 		process.exitCode = await runAuthLoginCommand(args.slice(2).filter((arg) => arg !== "--offline"));
 		return true;
 	}
-	if (args[0] === "auth" && args[1] === "logout") {
+	if (args[1] === "logout") {
 		process.exitCode = await runAuthLogoutCommand(args.slice(2).filter((arg) => arg !== "--offline"));
 		return true;
 	}
@@ -202,7 +198,10 @@ async function runAuthCommand(args: string[]): Promise<boolean> {
 		}
 		if (command.kind !== "check") {
 			const signal = AbortSignal.timeout(15_000);
-			const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal });
+			const [modelRuntime, { resolveCredentialForPrint }] = await Promise.all([
+				ModelRuntime.create({ allowModelNetwork: false, signal }),
+				import("./cli/credential-print.ts"),
+			]);
 			const credential = await resolveCredentialForPrint(
 				parsed,
 				modelRuntime,
@@ -218,6 +217,9 @@ async function runAuthCommand(args: string[]): Promise<boolean> {
 		let result: AuthCheckResult;
 		let credential: string | undefined;
 		try {
+			const { checkProviderAuth, createAuthCheckModelRuntime, getProviderCredential } = await import(
+				"./cli/auth-check.ts"
+			);
 			const credentials = command.noRefresh ? new ReadOnlyAuthStorage() : AuthStorage.create();
 			const modelRuntime = await createAuthCheckModelRuntime(credentials);
 			result = await checkProviderAuth(parsed, modelRuntime, { refresh: !command.noRefresh });
@@ -455,6 +457,7 @@ export async function createSessionManager(
 
 	if (parsed.resume) {
 		try {
+			const { selectSession } = await import("./cli/session-picker.ts");
 			const selectedPath = await selectSession(
 				(onProgress, signal) => SessionManager.list(cwd, sessionDir, onProgress, signal),
 				(onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal),
@@ -632,7 +635,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	if (process.platform === "win32") {
 		cleanupWindowsSelfUpdateQuarantine(getPackageDir());
 	}
-	cleanupManagedInstall();
+	if (process.env.PI_MANAGED_INSTALL_ROOT?.trim()) {
+		const { cleanupManagedInstall } = await import("./package-manager-cli.ts");
+		cleanupManagedInstall();
+	}
 
 	let cwd: string;
 	try {
@@ -651,21 +657,34 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
 	configureHttpDispatcher();
 
-	if (await handlePackageCommand(args, { extensionFactories })) {
-		const exitCode = process.exitCode ?? 0;
-		if (process.platform === "win32" && exitCode === 0 && args[0] === "update") {
-			// We normally prefer process.exit(0) for package commands so bad extensions cannot keep
-			// one-shot commands alive. On Windows, Node can assert after fetch() if process.exit(0)
-			// runs during teardown; let successful `pi update` drain naturally instead.
-			// https://github.com/nodejs/node/issues/56645
+	const firstArg = args[0];
+	if (
+		firstArg === "install" ||
+		firstArg === "remove" ||
+		firstArg === "uninstall" ||
+		firstArg === "update" ||
+		firstArg === "list"
+	) {
+		const { handlePackageCommand } = await import("./package-manager-cli.ts");
+		if (await handlePackageCommand(args, { extensionFactories })) {
+			const exitCode = process.exitCode ?? 0;
+			if (process.platform === "win32" && exitCode === 0 && args[0] === "update") {
+				// We normally prefer process.exit(0) for package commands so bad extensions cannot keep
+				// one-shot commands alive. On Windows, Node can assert after fetch() if process.exit(0)
+				// runs during teardown; let successful `pi update` drain naturally instead.
+				// https://github.com/nodejs/node/issues/56645
+				return;
+			}
+			process.exit(exitCode);
 			return;
 		}
-		process.exit(exitCode);
-		return;
 	}
 
-	if (await handleConfigCommand(args, { extensionFactories })) {
-		return;
+	if (firstArg === "config") {
+		const { handleConfigCommand } = await import("./package-manager-cli.ts");
+		if (await handleConfigCommand(args, { extensionFactories })) {
+			return;
+		}
 	}
 
 	if (args[0] === "mcp") {
@@ -729,9 +748,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 
 	// Experimental first-time setup: analytics opt-in.
 	// Runs before any runtime services are created so the chosen settings apply everywhere.
-	if (appMode === "interactive" && !parsed.help && parsed.listModels === undefined && shouldRunFirstTimeSetup()) {
-		await showFirstTimeSetup(startupSettingsManager);
-		time("firstTimeSetup");
+	if (appMode === "interactive" && !parsed.help && parsed.listModels === undefined) {
+		const { shouldRunFirstTimeSetup, showFirstTimeSetup } = await import("./cli/startup-ui.ts");
+		if (shouldRunFirstTimeSetup()) {
+			await showFirstTimeSetup(startupSettingsManager);
+			time("firstTimeSetup");
+		}
 	}
 
 	if (appMode === "interactive" && parsed.useTheme !== undefined) {
@@ -753,6 +775,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
 			const sessionFile = missingSessionCwdIssue.sessionFile!;
+			const { showStartupSelector } = await import("./cli/startup-ui.ts");
 			const choice = await showStartupSelector(
 				startupSettingsManager,
 				formatMissingSessionCwdPrompt(missingSessionCwdIssue),
@@ -863,10 +886,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 				additionalThemePaths: resolvedThemePaths,
 				noExtensions: parsed.noExtensions,
 				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
-				noSkills: parsed.noSkills,
-				noPromptTemplates: parsed.noPromptTemplates,
-				noThemes: parsed.noThemes,
-				noContextFiles: parsed.noContextFiles,
+				noSkills: parsed.noSkills || parsed.help,
+				noPromptTemplates: parsed.noPromptTemplates || parsed.help,
+				noThemes: parsed.noThemes || parsed.help,
+				noContextFiles: parsed.noContextFiles || parsed.help,
 				systemPrompt: parsed.systemPrompt,
 				appendSystemPrompt: parsed.appendSystemPrompt,
 				extensionFactories,
@@ -982,6 +1005,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	if (parsed.listModels !== undefined) {
 		writeDiagnosticsToStderr(startupDiagnostics);
 		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
+		const { listModels } = await import("./cli/list-models.ts");
 		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
 		process.exit(0);
 	}
@@ -1041,9 +1065,11 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 
 	if (appMode === "rpc") {
 		printTimings();
+		const { runRpcMode } = await import("./modes/rpc/rpc-mode.ts");
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
+		const { InteractiveMode } = await import("./modes/interactive/interactive-mode.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
 			migratedProviders,
 			startupDiagnostics,
@@ -1082,6 +1108,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		await interactiveMode.run();
 	} else {
 		printTimings();
+		const { runPrintMode } = await import("./modes/print-mode.ts");
 		const exitCode = await runPrintMode(runtime, {
 			mode: toPrintOutputMode(appMode),
 			messages: parsed.messages,

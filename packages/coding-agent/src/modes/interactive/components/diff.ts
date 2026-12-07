@@ -1,5 +1,12 @@
-import * as Diff from "diff";
+import { createRequire } from "node:module";
 import { theme } from "../theme/theme.ts";
+
+const require = createRequire(import.meta.url);
+let diffModule: typeof import("diff") | undefined;
+function getDiff(): typeof import("diff") {
+	diffModule ??= require("diff") as typeof import("diff");
+	return diffModule;
+}
 
 /**
  * Parse diff line to extract prefix, line number, and content.
@@ -33,7 +40,7 @@ function renderIntraLineDiff(oldContent: string, newContent: string): { removedL
 	}
 
 	const commonIndent = oldContent.slice(0, commonIndentLength);
-	const wordDiff = Diff.diffWords(oldContent.slice(commonIndentLength), newContent.slice(commonIndentLength));
+	const wordDiff = getDiff().diffWords(oldContent.slice(commonIndentLength), newContent.slice(commonIndentLength));
 	let removedLine = commonIndent;
 	let addedLine = commonIndent;
 	let isFirstRemoved = true;

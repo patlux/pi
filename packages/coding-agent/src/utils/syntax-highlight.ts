@@ -439,11 +439,36 @@ function resolveCanonicalLanguage(name: string): string | undefined {
 	return DEFERRED_LANGUAGE_ALIASES[key];
 }
 
+let dynamicLanguagesAvailable: boolean | undefined;
+
+function canResolveIndividualLanguages(): boolean {
+	if (dynamicLanguagesAvailable !== undefined) return dynamicLanguagesAvailable;
+	if (!isBundledRuntime) {
+		dynamicLanguagesAvailable = true;
+		return true;
+	}
+	if (isBunBinary) {
+		dynamicLanguagesAvailable = false;
+		return false;
+	}
+	try {
+		const loader = createRequire(import.meta.url);
+		// Keep specifier dynamic so esbuild does not bundle individual grammars into dist/bundle.
+		const probe = ["highlight.js", "lib", "languages", "yaml.js"].join("/");
+		loader.resolve(probe);
+		dynamicLanguagesAvailable = true;
+	} catch {
+		dynamicLanguagesAvailable = false;
+	}
+	return dynamicLanguagesAvailable;
+}
+
 function loadDynamicLanguageFile(canonical: string): LanguageFn | undefined {
-	// Keep dynamic specifier outside static esbuild analysis; only runs in unbundled ESM.
+	// Keep dynamic specifier outside static esbuild analysis.
 	const loader = createRequire(import.meta.url);
 	try {
-		return loader(`highlight.js/lib/languages/${canonical}.js`) as LanguageFn;
+		const spec = ["highlight.js", "lib", "languages", `${canonical}.js`].join("/");
+		return loader(spec) as LanguageFn;
 	} catch {
 		return undefined;
 	}
@@ -464,7 +489,7 @@ function ensureLanguageRegistered(canonical: string, visited?: Set<string>): voi
 			const deferredLoader = deferredLanguageLoaders?.[canonical];
 			if (deferredLoader) {
 				fn = deferredLoader();
-			} else if (!isBundledRuntime) {
+			} else if (canResolveIndividualLanguages()) {
 				fn = loadDynamicLanguageFile(canonical);
 			}
 		}
@@ -517,9 +542,10 @@ export function loadAllHighlightLanguages(): Promise<void> {
 	if (!allLanguagesPromise) {
 		allLanguagesPromise = new Promise((resolve) => {
 			setImmediate(() => {
-				if (!isBundledRuntime) {
-					// In unbundled installs, mark all 191 grammars available and load each file
-					// synchronously on first highlight() call instead of loading ~15 MB eagerly.
+				if (canResolveIndividualLanguages()) {
+					// When individual grammar files are resolvable on disk (unbundled or Node/Bun bundle
+					// with node_modules), mark all 191 grammars available and load each synchronously on
+					// first highlight() call instead of loading ~15 MB eagerly.
 					allLanguagesEnabled = true;
 					resolve();
 					return;
@@ -552,7 +578,10 @@ export interface HighlightOptions {
 }
 
 const SPAN_CLOSE = "</span>";
+const SPAN_HLJS_FAST_PREFIX = '<span class="hljs-';
 const HIGHLIGHT_CLASS_PREFIX = "hljs-";
+
+const themeScopeFormatterCache = new WeakMap<HighlightTheme, Map<string, HighlightFormatter | undefined>>();
 
 function getScopeFromSpanTag(tag: string): string | undefined {
 	const match = /\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(tag);
@@ -571,28 +600,29 @@ function getScopeFromSpanTag(tag: string): string | undefined {
 }
 
 function getScopeFormatter(scope: string, theme: HighlightTheme): HighlightFormatter | undefined {
-	const exact = theme[scope];
-	if (exact) {
-		return exact;
+	let cache = themeScopeFormatterCache.get(theme);
+	if (!cache) {
+		cache = new Map();
+		themeScopeFormatterCache.set(theme, cache);
 	}
-
-	const dotIndex = scope.indexOf(".");
-	if (dotIndex !== -1) {
-		const prefixFormatter = theme[scope.slice(0, dotIndex)];
-		if (prefixFormatter) {
-			return prefixFormatter;
+	if (cache.has(scope)) {
+		return cache.get(scope);
+	}
+	let found = theme[scope];
+	if (!found) {
+		const dotIndex = scope.indexOf(".");
+		if (dotIndex !== -1) {
+			found = theme[scope.slice(0, dotIndex)];
 		}
 	}
-
-	const dashIndex = scope.indexOf("-");
-	if (dashIndex !== -1) {
-		const prefixFormatter = theme[scope.slice(0, dashIndex)];
-		if (prefixFormatter) {
-			return prefixFormatter;
+	if (!found) {
+		const dashIndex = scope.indexOf("-");
+		if (dashIndex !== -1) {
+			found = theme[scope.slice(0, dashIndex)];
 		}
 	}
-
-	return undefined;
+	cache.set(scope, found);
+	return found;
 }
 
 function getActiveFormatter(scopes: Array<string | undefined>, theme: HighlightTheme): HighlightFormatter | undefined {
@@ -613,53 +643,107 @@ function isSpanOpenTagStart(html: string, index: number): boolean {
 	if (!html.startsWith("<span", index)) {
 		return false;
 	}
-	const nextChar = html[index + "<span".length];
-	return nextChar === ">" || nextChar === " " || nextChar === "\t" || nextChar === "\n" || nextChar === "\r";
+	const nextChar = html.charCodeAt(index + 5);
+	return nextChar === 0x3e || nextChar === 0x20 || nextChar === 0x09 || nextChar === 0x0a || nextChar === 0x0d;
+}
+
+function formatTextWithNewlines(text: string, formatter: HighlightFormatter): string {
+	const nl = text.indexOf("\n");
+	if (nl === -1) {
+		return formatter(text);
+	}
+	let out = "";
+	let start = 0;
+	let pos = nl;
+	while (true) {
+		if (pos > start) {
+			out += formatter(text.slice(start, pos));
+		}
+		out += "\n";
+		start = pos + 1;
+		pos = text.indexOf("\n", start);
+		if (pos === -1) {
+			if (start < text.length) {
+				out += formatter(text.slice(start));
+			}
+			break;
+		}
+	}
+	return out;
 }
 
 export function renderHighlightedHtml(html: string, theme: HighlightTheme = {}): string {
+	const len = html.length;
+	if (len === 0) return "";
 	let output = "";
 	let textBuffer = "";
 	const scopes: Array<string | undefined> = [];
+	const formatterStack: Array<HighlightFormatter | undefined> = [];
+	let activeFormatter: HighlightFormatter | undefined = theme.default;
 
-	const flushText = () => {
-		if (!textBuffer) {
-			return;
-		}
-		const formatter = getActiveFormatter(scopes, theme);
-		output += formatter
-			? textBuffer
-					.split("\n")
-					.map((line) => (line ? formatter(line) : line))
-					.join("\n")
-			: textBuffer;
+	const flushText = (): void => {
+		if (textBuffer.length === 0) return;
+		output += activeFormatter ? formatTextWithNewlines(textBuffer, activeFormatter) : textBuffer;
 		textBuffer = "";
 	};
 
 	let index = 0;
-	while (index < html.length) {
-		if (isSpanOpenTagStart(html, index)) {
-			const tagEndIndex = html.indexOf(">", index + 5);
-			if (tagEndIndex !== -1) {
+	while (index < len) {
+		const ch = html.charCodeAt(index);
+		if (ch === 0x3c) {
+			// Fast path for standard highlight.js `<span class="hljs-...">` tags (avoids regex + split).
+			if (html.startsWith(SPAN_HLJS_FAST_PREFIX, index)) {
+				const tagEnd = html.indexOf(">", index + 18);
+				if (tagEnd !== -1) {
+					flushText();
+					const scopeStart = index + 18;
+					let scopeEnd = scopeStart;
+					while (scopeEnd < tagEnd) {
+						const c = html.charCodeAt(scopeEnd);
+						if (c === 0x22 || c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) break;
+						scopeEnd++;
+					}
+					const scope = scopeEnd > scopeStart ? html.slice(scopeStart, scopeEnd) : undefined;
+					scopes.push(scope);
+					formatterStack.push(activeFormatter);
+					if (scope) {
+						const nextFmt = getScopeFormatter(scope, theme);
+						if (nextFmt) activeFormatter = nextFmt;
+					}
+					index = tagEnd + 1;
+					continue;
+				}
+			}
+
+			if (html.startsWith(SPAN_CLOSE, index)) {
 				flushText();
-				const tag = html.slice(index, tagEndIndex + 1);
-				const scope = getScopeFromSpanTag(tag);
-				scopes.push(scope);
-				index = tagEndIndex + 1;
+				if (scopes.length > 0) {
+					scopes.pop();
+					activeFormatter = formatterStack.pop();
+				}
+				index += SPAN_CLOSE.length;
 				continue;
 			}
-		}
 
-		if (html.startsWith(SPAN_CLOSE, index)) {
-			flushText();
-			if (scopes.length > 0) {
-				scopes.pop();
+			if (isSpanOpenTagStart(html, index)) {
+				const tagEndIndex = html.indexOf(">", index + 5);
+				if (tagEndIndex !== -1) {
+					flushText();
+					const tag = html.slice(index, tagEndIndex + 1);
+					const scope = getScopeFromSpanTag(tag);
+					scopes.push(scope);
+					formatterStack.push(activeFormatter);
+					if (scope) {
+						const nextFmt = getScopeFormatter(scope, theme);
+						if (nextFmt) activeFormatter = nextFmt;
+					} else {
+						activeFormatter = getActiveFormatter(scopes, theme);
+					}
+					index = tagEndIndex + 1;
+					continue;
+				}
 			}
-			index += SPAN_CLOSE.length;
-			continue;
-		}
-
-		if (html[index] === "&") {
+		} else if (ch === 0x26) {
 			const decoded = decodeHtmlEntityAt(html, index);
 			if (decoded) {
 				textBuffer += decoded.text;
@@ -668,30 +752,253 @@ export function renderHighlightedHtml(html: string, theme: HighlightTheme = {}):
 			}
 		}
 
-		textBuffer += html[index];
+		// Bulk-scan plain text until the next `<` or `&`.
+		const start = index;
 		index++;
+		while (index < len) {
+			const c = html.charCodeAt(index);
+			if (c === 0x3c || c === 0x26) break;
+			index++;
+		}
+		textBuffer += html.slice(start, index);
 	}
 
 	flushText();
 	return output;
 }
 
+// ============================================================================
+// Incremental root-state checkpointing for streaming code blocks
+// ============================================================================
+
+const INCREMENTAL_MIN_CODE_CHARS = 384;
+const INCREMENTAL_MIN_SEAL_CHUNK = 160;
+const INCREMENTAL_CACHE_MAX = 8;
+
+const BRACE_CHECKPOINT_LANGS = new Set([
+	"c",
+	"cpp",
+	"rust",
+	"go",
+	"java",
+	"csharp",
+	"kotlin",
+	"swift",
+	"scala",
+	"dart",
+	"groovy",
+]);
+const BLANK_LINE_CHECKPOINT_LANGS = new Set(["python", "bash", "nix", "ruby", "lua", "perl"]);
+const JSX_TAG_START_RE = /(?:^|[^\w$])<(?:[A-Za-z][\w.-]*|>)/;
+const JS_START_ANCHORED_RE = /^\s*['"]use (?:strict|asm)['"]/;
+const PYTHON_TOPLEVEL_START_RE = /^(?:def |async def |class |import |from )/;
+
+interface StreamHighlightCacheEntry {
+	canonical: string;
+	language: string;
+	ignoreIllegals: boolean | undefined;
+	theme: HighlightTheme | undefined;
+	langCount: number;
+	sealedPrefix: string;
+	sealedAnsi: string;
+}
+
+const rootTopCache = new Map<string, unknown>();
+const streamHighlightCache: StreamHighlightCacheEntry[] = [];
+
+function getLanguageRootTop(hljs: HLJSApi, language: string): unknown {
+	const key = `${language}\0${allLanguagesMaterialized ? 1 : 0}\0${loadedSubLanguages.has(language) ? 1 : 0}`;
+	if (rootTopCache.has(key)) return rootTopCache.get(key);
+	const top = (hljs.highlight("", { language, ignoreIllegals: true }) as { top?: unknown }).top;
+	rootTopCache.set(key, top);
+	return top;
+}
+
+function isSafeCheckpointBeforeNl(code: string, nlIdx: number, canonical: string): boolean {
+	let j = nlIdx - 1;
+	while (j >= 0 && (code.charCodeAt(j) === 0x20 || code.charCodeAt(j) === 0x09)) j--;
+	if (j < 0) return false;
+	const ch = code.charCodeAt(j);
+
+	if (canonical === "typescript" || canonical === "javascript") {
+		// Only `}` (never `;`, which is in highlight.js RE_STARTERS_RE and consumes following whitespace/newlines).
+		if (ch !== 0x7d) return false;
+		// Guard against `^\s*['"]use (strict|asm)['"]` anchored to start-of-string in the tail.
+		if (JS_START_ANCHORED_RE.test(code.slice(nlIdx + 1, nlIdx + 32))) return false;
+		return true;
+	}
+	if (canonical === "json") {
+		return ch === 0x7d || ch === 0x5d;
+	}
+	if (BRACE_CHECKPOINT_LANGS.has(canonical)) {
+		return ch === 0x7d || ch === 0x3b;
+	}
+	if (canonical === "python") {
+		if (ch === 0x0a) return true;
+		// Column-0 `def`/`class`/`import`/`from` after a non-continuation, non-decorator line.
+		if (ch === 0x5c || ch === 0x2c || ch === 0x28 || ch === 0x5b || ch === 0x7b) return false;
+		const lineStart = code.lastIndexOf("\n", j) + 1;
+		if (code.charCodeAt(lineStart) === 0x40) return false; // `@decorator`
+		return PYTHON_TOPLEVEL_START_RE.test(code.slice(nlIdx + 1, nlIdx + 24));
+	}
+	if (BLANK_LINE_CHECKPOINT_LANGS.has(canonical)) {
+		if (ch !== 0x0a) return false;
+		if (canonical === "bash" && code.startsWith("#!", nlIdx + 1)) return false;
+		return true;
+	}
+	return false;
+}
+
+function canUseIncrementalForLang(canonical: string): boolean {
+	return (
+		canonical === "typescript" ||
+		canonical === "javascript" ||
+		canonical === "json" ||
+		BRACE_CHECKPOINT_LANGS.has(canonical) ||
+		BLANK_LINE_CHECKPOINT_LANGS.has(canonical)
+	);
+}
+
+function findMatchingStreamCache(
+	code: string,
+	canonical: string,
+	language: string,
+	ignoreIllegals: boolean | undefined,
+	theme: HighlightTheme | undefined,
+	langCount: number,
+): StreamHighlightCacheEntry | undefined {
+	let best: StreamHighlightCacheEntry | undefined;
+	for (let i = streamHighlightCache.length - 1; i >= 0; i--) {
+		const entry = streamHighlightCache[i]!;
+		if (
+			entry.canonical === canonical &&
+			entry.language === language &&
+			entry.ignoreIllegals === ignoreIllegals &&
+			entry.theme === theme &&
+			entry.langCount === langCount &&
+			code.length > entry.sealedPrefix.length &&
+			code.startsWith(entry.sealedPrefix)
+		) {
+			if (!best || entry.sealedPrefix.length > best.sealedPrefix.length) {
+				best = entry;
+			}
+		}
+	}
+	return best;
+}
+
+function putStreamCache(entry: StreamHighlightCacheEntry): void {
+	const existingIdx = streamHighlightCache.indexOf(entry);
+	if (existingIdx !== -1) {
+		if (existingIdx !== streamHighlightCache.length - 1) {
+			streamHighlightCache.splice(existingIdx, 1);
+			streamHighlightCache.push(entry);
+		}
+		return;
+	}
+	if (streamHighlightCache.length >= INCREMENTAL_CACHE_MAX) {
+		streamHighlightCache.shift();
+	}
+	streamHighlightCache.push(entry);
+}
+
+function highlightWithIncrementalCheckpoint(
+	hljs: HLJSApi,
+	code: string,
+	language: string,
+	canonical: string,
+	ignoreIllegals: boolean | undefined,
+	theme: HighlightTheme | undefined,
+): string | undefined {
+	if (code.length < INCREMENTAL_MIN_CODE_CHARS || !canUseIncrementalForLang(canonical)) {
+		return undefined;
+	}
+	const rootTop = getLanguageRootTop(hljs, language);
+	if (!rootTop) return undefined;
+
+	const langCount = getHighlightLanguageCount();
+	let cached = findMatchingStreamCache(code, canonical, language, ignoreIllegals, theme, langCount);
+	const sealedStart = cached ? cached.sealedPrefix.length : 0;
+
+	// Locate the latest safe pre-newline checkpoint inside the unsealed suffix.
+	let cut = -1;
+	const minCut = sealedStart + INCREMENTAL_MIN_SEAL_CHUNK;
+	for (let p = code.length - 1; p >= minCut; p--) {
+		if (code.charCodeAt(p) === 0x0a && isSafeCheckpointBeforeNl(code, p, canonical)) {
+			cut = p;
+			break;
+		}
+	}
+
+	if (cut >= minCut) {
+		const candidate = code.slice(sealedStart, cut);
+		// Skip checkpointing JS/TS chunks that may open a JSX tag whose closing tag arrives later.
+		const mayHaveJsx =
+			(canonical === "typescript" || canonical === "javascript") &&
+			candidate.includes("<") &&
+			JSX_TAG_START_RE.test(candidate);
+		if (!mayHaveJsx) {
+			const candRes = hljs.highlight(candidate, { language, ignoreIllegals }) as {
+				value: string;
+				top?: unknown;
+				illegal?: boolean;
+			};
+			if (candRes.top === rootTop && !candRes.illegal) {
+				const candAnsi = renderHighlightedHtml(candRes.value, theme);
+				const nextSealedPrefix = code.slice(0, cut);
+				const nextSealedAnsi = (cached ? cached.sealedAnsi : "") + candAnsi;
+				if (cached) {
+					cached.sealedPrefix = nextSealedPrefix;
+					cached.sealedAnsi = nextSealedAnsi;
+					putStreamCache(cached);
+				} else {
+					cached = {
+						canonical,
+						language,
+						ignoreIllegals,
+						theme,
+						langCount,
+						sealedPrefix: nextSealedPrefix,
+						sealedAnsi: nextSealedAnsi,
+					};
+					putStreamCache(cached);
+				}
+			}
+		}
+	}
+
+	if (!cached) return undefined;
+	const tail = code.slice(cached.sealedPrefix.length);
+	const tailHtml = hljs.highlight(tail, { language, ignoreIllegals }).value;
+	return cached.sealedAnsi + renderHighlightedHtml(tailHtml, theme);
+}
+
 export function highlight(code: string, options: HighlightOptions = {}): string {
 	const hljs = getHljs();
-	let html: string;
 	if (options.language) {
 		const canonical = resolveCanonicalLanguage(options.language);
 		if (canonical) {
 			ensureLanguageRegistered(canonical);
+			const incremental = highlightWithIncrementalCheckpoint(
+				hljs,
+				code,
+				options.language,
+				canonical,
+				options.ignoreIllegals,
+				options.theme,
+			);
+			if (incremental !== undefined) {
+				return incremental;
+			}
 		}
-		html = hljs.highlight(code, {
+		const html = hljs.highlight(code, {
 			language: options.language,
 			ignoreIllegals: options.ignoreIllegals,
 		}).value;
-	} else {
-		ensureAllAvailableLanguagesForAuto(options.languageSubset);
-		html = hljs.highlightAuto(code, options.languageSubset).value;
+		return renderHighlightedHtml(html, options.theme);
 	}
+	ensureAllAvailableLanguagesForAuto(options.languageSubset);
+	const html = hljs.highlightAuto(code, options.languageSubset).value;
 	return renderHighlightedHtml(html, options.theme);
 }
 

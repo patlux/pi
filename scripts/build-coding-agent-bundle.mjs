@@ -75,6 +75,32 @@ const httpsProxyAgentNamedExportPlugin = {
 	},
 };
 
+const bundleHostModulesPlugin = {
+	name: "bundle-host-modules",
+	setup(build) {
+		const targets = {
+			"vm-typebox": 'export * from "typebox";',
+			"vm-typebox-compile": 'export * from "typebox/compile";',
+			"vm-typebox-value": 'export * from "typebox/value";',
+			"vm-pi-agent-core": 'export * from "@earendil-works/pi-agent-core";',
+			"vm-pi-tui": 'export * from "@earendil-works/pi-tui";',
+			"vm-pi-ai": 'export * from "./packages/coding-agent/dist/core/extensions/pi-ai-extension-view.js";',
+			"vm-pi-ai-models": 'export * from "@earendil-works/pi-ai/models";',
+			"vm-pi-ai-oauth": 'export * from "@earendil-works/pi-ai/oauth";',
+			"vm-pi-ai-providers": 'export * from "@earendil-works/pi-ai/providers/all";',
+		};
+		build.onResolve({ filter: /^pi-vm:/ }, (args) => ({
+			namespace: "pi-vm",
+			path: args.path.slice("pi-vm:".length),
+		}));
+		build.onLoad({ filter: /.*/, namespace: "pi-vm" }, (args) => ({
+			contents: targets[args.path],
+			loader: "js",
+			resolveDir: repoRoot,
+		}));
+	},
+};
+
 function commonBuildOptions() {
 	return {
 		absWorkingDir: repoRoot,
@@ -93,7 +119,7 @@ function commonBuildOptions() {
 		// package replaces it with a synchronous lazy require so jiti loads only
 		// when importing an extension; Babel remains deferred until a cache miss
 		// needs transformation.
-		plugins: [lazyJitiPlugin, httpsProxyAgentNamedExportPlugin],
+		plugins: [lazyJitiPlugin, httpsProxyAgentNamedExportPlugin, bundleHostModulesPlugin],
 		sourcemap: false,
 		target: "node22.19",
 		// Do not apply the monorepo's source-oriented path aliases while bundling
@@ -161,6 +187,15 @@ const mainResult = await build({
 		"cli-runtime": join(codingAgentDistDir, "cli.js"),
 		index: join(codingAgentDistDir, "index.js"),
 		"rpc-entry": join(codingAgentDistDir, "rpc-entry.js"),
+		"vm-typebox": "pi-vm:vm-typebox",
+		"vm-typebox-compile": "pi-vm:vm-typebox-compile",
+		"vm-typebox-value": "pi-vm:vm-typebox-value",
+		"vm-pi-agent-core": "pi-vm:vm-pi-agent-core",
+		"vm-pi-tui": "pi-vm:vm-pi-tui",
+		"vm-pi-ai": "pi-vm:vm-pi-ai",
+		"vm-pi-ai-models": "pi-vm:vm-pi-ai-models",
+		"vm-pi-ai-oauth": "pi-vm:vm-pi-ai-oauth",
+		"vm-pi-ai-providers": "pi-vm:vm-pi-ai-providers",
 	},
 	outdir: bundleDir,
 	chunkNames: "chunks/[name]-[hash]",

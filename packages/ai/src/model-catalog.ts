@@ -51,12 +51,18 @@ export type ClassifierModelCatalog<TGroups extends ModelGroups, TProvider extend
 };
 
 function flattenModelCatalog(groups: ModelGroups, type: ModelType): Record<string, object> {
-	return Object.fromEntries(
-		Object.values(groups)
-			.flatMap((models) => Object.values(models))
-			.filter((model) => (model as { type?: unknown }).type === type)
-			.map((model) => [(model as { id: string }).id, model]),
-	);
+	const result: Record<string, object> = {};
+	for (const apiKey in groups) {
+		const models = groups[apiKey];
+		if (!models) continue;
+		for (const modelKey in models) {
+			const model = models[modelKey] as { id?: string; type?: unknown } | undefined;
+			if (model && model.type === type && typeof model.id === "string") {
+				result[model.id] = model;
+			}
+		}
+	}
+	return result;
 }
 
 export function flattenChatModelCatalog<const TProvider extends ProviderId, const TGroups extends ModelGroups>(

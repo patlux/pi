@@ -1,4 +1,5 @@
 import {
+	Key,
 	type Keybinding,
 	type KeybindingDefinitions,
 	type KeybindingsConfig,
@@ -8,11 +9,9 @@ import {
 } from "@earendil-works/pi-tui";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { Compile } from "typebox/compile";
 import { getAgentDir } from "../config.ts";
 import { stripBom } from "../utils/text.ts";
 import { isWSL } from "../utils/wsl.ts";
-import { KeybindingValueSchema } from "./key-id-schema.ts";
 
 export function useWindowsKeybindings(
 	platform: NodeJS.Platform = process.platform,
@@ -265,13 +264,42 @@ function isLegacyKeybindingName(key: string): key is keyof typeof KEYBINDING_NAM
 	return key in KEYBINDING_NAME_MIGRATIONS;
 }
 
-const validateKeybindingValue = Compile(KeybindingValueSchema);
+let keyIdRegex: RegExp | undefined;
+
+function getKeyIdRegex(): RegExp {
+	if (!keyIdRegex) {
+		const modifiers = ["ctrl", "shift", "alt", "super"] as const;
+		const baseKeyPattern = `(?:[a-z0-9]|${Object.values(Key)
+			.flatMap((value) => (typeof value === "string" ? [value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")] : []))
+			.join("|")})`;
+		const duplicateModifierPattern = modifiers.map((modifier) => `${modifier}\\+.*${modifier}\\+`).join("|");
+		keyIdRegex = new RegExp(
+			`^(?!.*(?:${duplicateModifierPattern}))(?:(?:${modifiers.join("|")})\\+){0,4}${baseKeyPattern}$`,
+		);
+	}
+	return keyIdRegex;
+}
+
+function isKeybindingValue(value: unknown): value is KeyId | KeyId[] {
+	const re = getKeyIdRegex();
+	if (typeof value === "string") {
+		return re.test(value);
+	}
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			const item = value[i];
+			if (typeof item !== "string" || !re.test(item)) return false;
+		}
+		return true;
+	}
+	return false;
+}
 
 function toKeybindingsConfig(value: Record<string, unknown>): KeybindingsConfig {
 	const config: KeybindingsConfig = {};
 	for (const [key, binding] of Object.entries(value)) {
 		if (key === "$schema") continue;
-		if (validateKeybindingValue.Check(binding)) config[key] = binding;
+		if (isKeybindingValue(binding)) config[key] = binding;
 	}
 	return config;
 }

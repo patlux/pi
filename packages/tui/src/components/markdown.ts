@@ -414,8 +414,27 @@ export class Markdown implements Component {
 	// Held weakly like the tokens: the blocks repeat the source in their keys and the code in their highlighting, and
 	// only a burst of renders, such as streaming or a resize, needs them.
 	private blocks?: WeakRef<Map<string, RenderedBlock>>;
+	// Rendered output of the mathematically sealed streaming prefix for a specific width.
+	// Reused directly on subsequent streaming deltas so already-completed blocks are never
+	// re-iterated, re-hashed, or re-copied into `blocks` on every token.
+	private sealedRendered?: WeakRef<{
+		prefixRaw: string;
+		width: number;
+		lines: string[];
+		blocks: Map<string, RenderedBlock>;
+	}>;
 	// Highlighted code of the block being rendered, only set while renderBlock runs.
 	private blockHighlightedCode?: Map<string, string[]>;
+	// Weak per-line wrap/pad cache for the actively streaming code block so unchanged leading lines
+	// skip wrapTextWithAnsi / visibleWidth / background padding on every streaming delta.
+	private streamingCodeLineCache?: WeakRef<{
+		width: number;
+		contentWidth: number;
+		padX: number;
+		bgFn: ((text: string) => string) | undefined;
+		rawLines: string[];
+		wrappedGroups: string[][];
+	}>;
 
 	constructor(
 		text: string,
@@ -443,6 +462,8 @@ export class Markdown implements Component {
 		this.clearRenderCache();
 		// The theme may have changed, which changes every styled line and the default style's prefix.
 		this.blocks = undefined;
+		this.sealedRendered = undefined;
+		this.streamingCodeLineCache = undefined;
 		this.defaultStylePrefix = undefined;
 	}
 
@@ -465,6 +486,7 @@ export class Markdown implements Component {
 		// Don't render anything if there's no actual text
 		if (!text || text.trim() === "") {
 			this.blocks = undefined;
+			this.sealedRendered = undefined;
 			const result: string[] = [];
 			// Update cache
 			this.cachedText = this.text;
@@ -473,43 +495,46 @@ export class Markdown implements Component {
 			return result;
 		}
 
-		// Replace tabs with 3 spaces for consistent rendering
-		const normalizedText = text.replace(/\t/g, "   ");
+		// Replace tabs with 3 spaces for consistent rendering (skip regex when no tabs exist)
+		const normalizedText = text.includes("\t") ? text.replace(/\t/g, "   ") : text;
 
 		// Parse markdown to HTML-like tokens, reusing any sealed completed prefix while streaming.
 		const cached = this.cachedTokens?.deref();
 		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
+		let sealedPrefix = cached?.source === normalizedText ? cached.sealedPrefix : undefined;
+		let prevSealedForRender: { prefixRaw: string; prefixTokens: Token[] } | undefined;
 		if (!tokens) {
-			let sealedPrefix: { prefixRaw: string; prefixTokens: Token[] } | undefined;
 			const prevSealed = cached?.sealedPrefix;
 			if (
 				prevSealed &&
-				!normalizedText.includes("\r") &&
 				normalizedText.length > prevSealed.prefixRaw.length &&
 				normalizedText.startsWith(prevSealed.prefixRaw)
 			) {
 				const suffix = normalizedText.slice(prevSealed.prefixRaw.length);
-				const suffixTokens = markdownParser.lexer(suffix);
-				if (
-					Object.keys(suffixTokens.links).length === 0 &&
-					suffixTokens[0]?.type !== "space" &&
-					suffixTokens[0]?.type !== "html" &&
-					suffixTokens[0]?.type !== "def"
-				) {
-					const suffixSealed = computeSealedLexPrefix(suffix, suffixTokens);
-					trimPartialClosingFences(suffixTokens);
-					removeHtmlCommentBlocks(suffixTokens);
-					const combined = Object.assign([...prevSealed.prefixTokens, ...suffixTokens], {
-						links: suffixTokens.links,
-					}) as TokensList;
-					tokens = combined;
-					if (suffixSealed) {
-						sealedPrefix = {
-							prefixRaw: prevSealed.prefixRaw + suffixSealed.prefixRaw,
-							prefixTokens: [...prevSealed.prefixTokens, ...suffixSealed.prefixTokens],
-						};
-					} else {
-						sealedPrefix = prevSealed;
+				if (!suffix.includes("\r")) {
+					const suffixTokens = markdownParser.lexer(suffix);
+					if (
+						Object.keys(suffixTokens.links).length === 0 &&
+						suffixTokens[0]?.type !== "space" &&
+						suffixTokens[0]?.type !== "html" &&
+						suffixTokens[0]?.type !== "def"
+					) {
+						const suffixSealed = computeSealedLexPrefix(suffix, suffixTokens);
+						trimPartialClosingFences(suffixTokens);
+						removeHtmlCommentBlocks(suffixTokens);
+						const combined = Object.assign([...prevSealed.prefixTokens, ...suffixTokens], {
+							links: suffixTokens.links,
+						}) as TokensList;
+						tokens = combined;
+						prevSealedForRender = prevSealed;
+						if (suffixSealed) {
+							sealedPrefix = {
+								prefixRaw: prevSealed.prefixRaw + suffixSealed.prefixRaw,
+								prefixTokens: [...prevSealed.prefixTokens, ...suffixSealed.prefixTokens],
+							};
+						} else {
+							sealedPrefix = prevSealed;
+						}
 					}
 				}
 			}
@@ -526,35 +551,150 @@ export class Markdown implements Component {
 		// differently; such texts are rare in practice and render without reusing blocks.
 		const reuseBlocks = Object.keys(tokens.links).length === 0;
 		const previousBlocks = this.blocks?.deref();
-		const blocks = new Map<string, RenderedBlock>();
-		this.blocks = new WeakRef(blocks);
-		const contentLines: string[] = [];
-		for (let i = 0; i < tokens.length; i++) {
-			const token = tokens[i];
-			const nextTokenType = tokens[i + 1]?.type;
-			const reused = reuseBlocks ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
-			const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
-			if (block.width !== width || block.nextTokenType !== nextTokenType) {
-				this.renderBlock(block, token, nextTokenType, width, contentWidth);
+		const prevSealedRender = this.sealedRendered?.deref();
+
+		let contentLines: string[];
+		if (reuseBlocks && sealedPrefix && sealedPrefix.prefixTokens.length > 0) {
+			const sealedCount = sealedPrefix.prefixTokens.length;
+			let sealedLines: string[];
+			let sealedBlocks: Map<string, RenderedBlock>;
+
+			if (
+				prevSealedRender &&
+				prevSealedRender.width === width &&
+				prevSealedRender.prefixRaw === sealedPrefix.prefixRaw
+			) {
+				// Fast streaming path: sealed prefix unchanged — zero iteration or Map hashing over sealed blocks.
+				sealedLines = prevSealedRender.lines;
+				sealedBlocks = prevSealedRender.blocks;
+			} else if (
+				prevSealedRender &&
+				prevSealedRender.width === width &&
+				prevSealedForRender &&
+				prevSealedRender.prefixRaw === prevSealedForRender.prefixRaw &&
+				sealedPrefix.prefixRaw.length > prevSealedForRender.prefixRaw.length
+			) {
+				// Incremental seal advance: append only newly completed blocks onto cached sealed lines.
+				sealedBlocks = prevSealedRender.blocks;
+				const addedLines: string[] = [];
+				for (let i = prevSealedForRender.prefixTokens.length; i < sealedCount; i++) {
+					const token = tokens[i];
+					const nextTokenType = tokens[i + 1]?.type;
+					const reused = sealedBlocks.get(token.raw) ?? previousBlocks?.get(token.raw);
+					const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+					if (block.width !== width || block.nextTokenType !== nextTokenType) {
+						this.renderBlock(block, token, nextTokenType, width, contentWidth);
+					}
+					sealedBlocks.set(token.raw, block);
+					for (let l = 0; l < block.lines.length; l++) {
+						addedLines.push(block.lines[l]);
+					}
+				}
+				sealedLines = prevSealedRender.lines.concat(addedLines);
+				this.sealedRendered = new WeakRef({
+					prefixRaw: sealedPrefix.prefixRaw,
+					width,
+					lines: sealedLines,
+					blocks: sealedBlocks,
+				});
+			} else {
+				// Build sealed prefix lines for this width (reusing highlightedCode across resizes).
+				sealedBlocks = new Map<string, RenderedBlock>();
+				sealedLines = [];
+				for (let i = 0; i < sealedCount; i++) {
+					const token = tokens[i];
+					const nextTokenType = tokens[i + 1]?.type;
+					const reused =
+						sealedBlocks.get(token.raw) ??
+						previousBlocks?.get(token.raw) ??
+						prevSealedRender?.blocks.get(token.raw);
+					const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+					if (block.width !== width || block.nextTokenType !== nextTokenType) {
+						this.renderBlock(block, token, nextTokenType, width, contentWidth);
+					}
+					sealedBlocks.set(token.raw, block);
+					for (let l = 0; l < block.lines.length; l++) {
+						sealedLines.push(block.lines[l]);
+					}
+				}
+				this.sealedRendered = new WeakRef({
+					prefixRaw: sealedPrefix.prefixRaw,
+					width,
+					lines: sealedLines,
+					blocks: sealedBlocks,
+				});
 			}
-			if (reuseBlocks) blocks.set(token.raw, block);
-			for (const line of block.lines) {
-				contentLines.push(line);
+
+			// Render only the unsealed suffix blocks (typically 1-3 blocks at the live streaming edge).
+			const tailBlocks = new Map<string, RenderedBlock>();
+			this.blocks = new WeakRef(tailBlocks);
+			const tailLines: string[] = [];
+			for (let i = sealedCount; i < tokens.length; i++) {
+				const token = tokens[i];
+				const nextTokenType = tokens[i + 1]?.type;
+				const ownReused = tailBlocks.get(token.raw) ?? previousBlocks?.get(token.raw);
+				let block: RenderedBlock;
+				if (ownReused) {
+					block = ownReused;
+				} else {
+					const sealedReused = sealedBlocks.get(token.raw);
+					if (sealedReused && sealedReused.width === width && sealedReused.nextTokenType === nextTokenType) {
+						block = sealedReused;
+					} else {
+						block = {
+							width: -1,
+							nextTokenType,
+							lines: [],
+							highlightedCode: sealedReused ? new Map(sealedReused.highlightedCode) : new Map(),
+						};
+					}
+				}
+				if (block.width !== width || block.nextTokenType !== nextTokenType) {
+					this.renderBlock(block, token, nextTokenType, width, contentWidth);
+				}
+				tailBlocks.set(token.raw, block);
+				for (let l = 0; l < block.lines.length; l++) {
+					tailLines.push(block.lines[l]);
+				}
+			}
+			contentLines = tailLines.length > 0 ? sealedLines.concat(tailLines) : sealedLines.slice();
+		} else {
+			this.sealedRendered = undefined;
+			const blocks = new Map<string, RenderedBlock>();
+			this.blocks = new WeakRef(blocks);
+			contentLines = [];
+			for (let i = 0; i < tokens.length; i++) {
+				const token = tokens[i];
+				const nextTokenType = tokens[i + 1]?.type;
+				const reused = reuseBlocks
+					? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw) ?? prevSealedRender?.blocks.get(token.raw))
+					: undefined;
+				const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+				if (block.width !== width || block.nextTokenType !== nextTokenType) {
+					this.renderBlock(block, token, nextTokenType, width, contentWidth);
+				}
+				if (reuseBlocks) blocks.set(token.raw, block);
+				for (let l = 0; l < block.lines.length; l++) {
+					contentLines.push(block.lines[l]);
+				}
 			}
 		}
 
-		// Add top/bottom padding (empty lines)
-		const bgFn = this.defaultTextStyle?.bgColor;
-		const emptyLine = " ".repeat(width);
-		const emptyLines: string[] = [];
-		for (let i = 0; i < this.paddingY; i++) {
-			const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
-			emptyLines.push(line);
+		// Add top/bottom padding (empty lines) only when paddingY > 0
+		let result: string[];
+		if (this.paddingY > 0) {
+			const bgFn = this.defaultTextStyle?.bgColor;
+			const emptyLine = " ".repeat(width);
+			const emptyLines: string[] = [];
+			for (let i = 0; i < this.paddingY; i++) {
+				const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
+				emptyLines.push(line);
+			}
+			flattenLines(emptyLines);
+			result = emptyLines.concat(contentLines, emptyLines);
+		} else {
+			result = contentLines;
 		}
-		flattenLines(emptyLines);
-
-		// Combine top padding, content, and bottom padding
-		const result = emptyLines.concat(contentLines, emptyLines);
 
 		// Update cache
 		this.cachedText = this.text;
@@ -573,32 +713,84 @@ export class Markdown implements Component {
 		contentWidth: number,
 	): void {
 		this.blockHighlightedCode = block.highlightedCode;
-		const leftMargin = " ".repeat(this.paddingX);
-		const rightMargin = " ".repeat(this.paddingX);
+		const padX = this.paddingX;
+		const leftMargin = padX > 0 ? " ".repeat(padX) : "";
+		const rightMargin = leftMargin;
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const lines: string[] = [];
 		// Image lines skip wrapping, so split them here: hard breaks after an image must stay separate rows.
-		const tokenLines = this.renderToken(token, contentWidth, nextTokenType).flatMap((line) =>
-			isImageLine(line) ? line.split("\n") : [line],
-		);
-		for (const line of tokenLines) {
-			if (isImageLine(line)) {
-				lines.push(line);
+		const rawTokenLines = this.renderToken(token, contentWidth, nextTokenType);
+		const isCodeToken = token.type === "code";
+		const prevCodeCache = isCodeToken ? this.streamingCodeLineCache?.deref() : undefined;
+		const canReuseCodeLines =
+			prevCodeCache !== undefined &&
+			prevCodeCache.width === width &&
+			prevCodeCache.contentWidth === contentWidth &&
+			prevCodeCache.padX === padX &&
+			prevCodeCache.bgFn === bgFn;
+		const nextWrappedGroups: string[][] | undefined = isCodeToken
+			? new Array<string[]>(rawTokenLines.length)
+			: undefined;
+
+		for (let i = 0; i < rawTokenLines.length; i++) {
+			const line = rawTokenLines[i];
+			if (canReuseCodeLines && i < prevCodeCache.rawLines.length && prevCodeCache.rawLines[i] === line) {
+				const reusedGroup = prevCodeCache.wrappedGroups[i]!;
+				nextWrappedGroups![i] = reusedGroup;
+				for (let g = 0; g < reusedGroup.length; g++) {
+					lines.push(reusedGroup[g]);
+				}
 				continue;
 			}
-			for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-				const lineWithMargins = leftMargin + wrappedLine + rightMargin;
+			if (isImageLine(line)) {
+				const group: string[] | undefined = nextWrappedGroups ? [] : undefined;
+				if (line.includes("\n")) {
+					const parts = line.split("\n");
+					for (let p = 0; p < parts.length; p++) {
+						if (group) group.push(parts[p]);
+						lines.push(parts[p]);
+					}
+				} else {
+					if (group) group.push(line);
+					lines.push(line);
+				}
+				if (nextWrappedGroups && group) nextWrappedGroups[i] = group;
+				continue;
+			}
+			const wrappedLines = wrapTextWithAnsi(line, contentWidth);
+			const group: string[] | undefined = nextWrappedGroups ? [] : undefined;
+			for (let w = 0; w < wrappedLines.length; w++) {
+				const wrappedLine = wrappedLines[w];
+				const lineWithMargins = padX > 0 ? leftMargin + wrappedLine + rightMargin : wrappedLine;
+				let outLine: string;
 				if (bgFn) {
-					lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
+					outLine = applyBackgroundToLine(lineWithMargins, width, bgFn);
 				} else {
 					// No background - just pad to width
 					const paddingNeeded = Math.max(0, width - visibleWidth(lineWithMargins));
-					lines.push(lineWithMargins + " ".repeat(paddingNeeded));
+					outLine = paddingNeeded > 0 ? lineWithMargins + " ".repeat(paddingNeeded) : lineWithMargins;
 				}
+				if (group) group.push(outLine);
+				lines.push(outLine);
+			}
+			if (group && nextWrappedGroups) {
+				flattenLines(group);
+				nextWrappedGroups[i] = group;
 			}
 		}
 		this.blockHighlightedCode = undefined;
-		flattenLines(lines);
+		if (nextWrappedGroups) {
+			this.streamingCodeLineCache = new WeakRef({
+				width,
+				contentWidth,
+				padX,
+				bgFn,
+				rawLines: rawTokenLines,
+				wrappedGroups: nextWrappedGroups,
+			});
+		} else {
+			flattenLines(lines);
+		}
 		block.lines = lines;
 		block.width = width;
 		block.nextTokenType = nextTokenType;

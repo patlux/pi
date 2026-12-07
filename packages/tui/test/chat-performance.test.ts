@@ -214,8 +214,67 @@ describe("TUI chat performance", () => {
 		assert.strictEqual(visibleWidth("a\u0301b"), 2);
 		assert.strictEqual(truncateToWidth("\x1b[31mabcdef\x1b[32mghij\x1b[0m", 7), "\x1b[31mabcd\x1b[0m...\x1b[0m");
 		assert.strictEqual(truncateToWidth("abcdefg\u0301hij", 8), "abcde\x1b[0m...\x1b[0m");
+		assert.strictEqual(
+			truncateToWidth("\x1b]8;;https://example.com\x07Click here\x1b]8;;\x07 — äöüß 🚀 CJK 日本語", 23),
+			"\x1b]8;;https://example.com\x07Click here\x1b]8;;\x07 — äöüß 🚀\x1B[0m...\x1B[0m",
+		);
 		assert.strictEqual(sliceByColumn("\x1b[31mab\x1b[32mcd\x1b[0m", 1, 2), "\x1b[31mb\x1b[32mc");
 		assert.strictEqual(sliceByColumn("a\x1b[32m中b", 2, 2, true), "\x1b[32mb");
 		assert.deepStrictEqual(wrapTextWithAnsi("one two three four five", 9), ["one two", "three", "four five"]);
+		// Styled ANSI + underline + OSC 8 + Latin/punctuation + tabs fast wrap
+		assert.deepStrictEqual(wrapTextWithAnsi("\x1b[4mhello world\x1b[24m", 5), [
+			"\x1b[4mhello\x1b[24m",
+			"\x1b[4mworld\x1b[24m",
+		]);
+		assert.deepStrictEqual(wrapTextWithAnsi("\x1b]8;;https://a.b\x07foo bar\x1b]8;;\x07", 3), [
+			"\x1b]8;;https://a.b\x07foo\x1b]8;;\x07",
+			"\x1b]8;;https://a.b\x07bar\x1b]8;;\x07",
+		]);
+		assert.deepStrictEqual(wrapTextWithAnsi("\tindented\täöüß • text", 14), ["\tindented", "äöüß • text"]);
+		// Width 0 must not loop infinitely
+		assert.ok(Array.isArray(wrapTextWithAnsi("hello", 0)));
+	});
+
+	it("Markdown sealedRendered prefix cache reuses completed blocks across streaming, resize, and duplicate blocks", () => {
+		let highlightCalls = 0;
+		const refTheme = {
+			...plainTheme,
+			highlightCode: (code: string) => code.split("\n").map((l) => `[HL:${l}]`),
+		};
+		const hlTheme = {
+			...plainTheme,
+			highlightCode: (code: string) => {
+				highlightCalls++;
+				return code.split("\n").map((l) => `[HL:${l}]`);
+			},
+		};
+		const md = new Markdown("", 1, 0, hlTheme);
+		const prefix = "## Section 1\n\nRepeated paragraph.\n\n```ts\nconst x = 1;\n```\n\n";
+		md.setText(`${prefix}Streaming tail a`);
+		const r1 = md.render(80);
+		assert.strictEqual(highlightCalls, 1);
+
+		// Subsequent streaming deltas reuse the sealed rendered prefix without re-highlighting.
+		md.setText(`${prefix}Streaming tail a b c`);
+		const r2 = md.render(80);
+		assert.strictEqual(highlightCalls, 1);
+		assert.deepStrictEqual(r2, new Markdown(`${prefix}Streaming tail a b c`, 1, 0, refTheme).render(80));
+
+		// Duplicate block in the suffix must match fresh render even with different nextTokenType.
+		const withDup = `${prefix}Repeated paragraph.`;
+		md.setText(withDup);
+		assert.deepStrictEqual(md.render(80), new Markdown(withDup, 1, 0, refTheme).render(80));
+		assert.strictEqual(highlightCalls, 1);
+
+		// Resize preserves highlightedCode inside sealedRendered.blocks.
+		const rResized = md.render(50);
+		assert.strictEqual(highlightCalls, 1);
+		assert.deepStrictEqual(rResized, new Markdown(withDup, 1, 0, refTheme).render(50));
+
+		// invalidate() clears sealedRendered and forces fresh highlighting on next render.
+		md.invalidate();
+		md.render(50);
+		assert.strictEqual(highlightCalls, 2);
+		assert.ok(r1.length > 0);
 	});
 });

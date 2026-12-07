@@ -2,7 +2,7 @@
 
 import { readFile } from "node:fs/promises";
 import { type Static, Type } from "typebox";
-import { Compile } from "typebox/compile";
+import type { Compile } from "typebox/compile";
 import type { TLocalizedValidationError } from "typebox/error";
 import { stripJsonComments } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
@@ -131,7 +131,15 @@ export const ModelsJsonSchemas = {
 	modelOverride: ModelOverrideSchema,
 };
 
-const validateModelsConfig = Compile(ModelsConfigSchema);
+let validateModelsConfig: ReturnType<typeof Compile<typeof ModelsConfigSchema>> | undefined;
+
+async function getValidateModelsConfig(): Promise<ReturnType<typeof Compile<typeof ModelsConfigSchema>>> {
+	if (!validateModelsConfig) {
+		const { Compile: compileSchema } = await import("typebox/compile");
+		validateModelsConfig = compileSchema(ModelsConfigSchema);
+	}
+	return validateModelsConfig;
+}
 
 export type ModelsJsonModel = Static<typeof ModelDefinitionSchema>;
 export type ModelsJsonModelOverride = Static<typeof ModelOverrideSchema>;
@@ -190,9 +198,10 @@ export class ModelConfig {
 			);
 		}
 
-		if (!validateModelsConfig.Check(parsed)) {
+		const validator = await getValidateModelsConfig();
+		if (!validator.Check(parsed)) {
 			const errors =
-				validateModelsConfig
+				validator
 					.Errors(parsed)
 					.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
 					.join("\n") || "Unknown schema error";
