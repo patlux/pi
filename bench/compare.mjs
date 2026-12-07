@@ -260,6 +260,38 @@ const rows = [
 		ratioStr(pickMem(summary.B8_startup_and_highlight.baseline), pickMem(summary.B8_startup_and_highlight.candidate)),
 		`\`${summary.B8_startup_and_highlight.eqHash}\``,
 	],
+	summary.B9_cli_version && [
+		"**B9** Cold `cli.js --version`",
+		"Median wall",
+		`${summary.B9_cli_version.baseline.medianMs} ms`,
+		`**${summary.B9_cli_version.candidate.medianMs} ms**`,
+		ratioStr(summary.B9_cli_version.baseline.medianMs, summary.B9_cli_version.candidate.medianMs),
+		`\`${summary.B9_cli_version.eqHash}\``,
+	],
+	summary.B10_json_repair && [
+		"**B10** `parseStreamingJson` (2,000 prefixes)",
+		"Total time",
+		`${summary.B10_json_repair.baseline.totalMs} ms`,
+		`**${summary.B10_json_repair.candidate.totalMs} ms**`,
+		ratioStr(summary.B10_json_repair.baseline.totalMs, summary.B10_json_repair.candidate.totalMs),
+		`\`${summary.B10_json_repair.eqHash}\``,
+	],
+	summary.B11_highlight_stream && [
+		"**B11** Streaming TS `highlight()` (200 snapshots)",
+		"Total time",
+		`${summary.B11_highlight_stream.baseline.totalMs} ms`,
+		`**${summary.B11_highlight_stream.candidate.totalMs} ms**`,
+		ratioStr(summary.B11_highlight_stream.baseline.totalMs, summary.B11_highlight_stream.candidate.totalMs),
+		`\`${summary.B11_highlight_stream.eqHash}\``,
+	],
+	summary.B12_fuzzy_and_diff && [
+		"**B12** `fuzzyFilter` (5k paths) + `generateDiffString`",
+		"Total time",
+		`${summary.B12_fuzzy_and_diff.baseline.totalMs} ms`,
+		`**${summary.B12_fuzzy_and_diff.candidate.totalMs} ms**`,
+		ratioStr(summary.B12_fuzzy_and_diff.baseline.totalMs, summary.B12_fuzzy_and_diff.candidate.totalMs),
+		`\`${summary.B12_fuzzy_and_diff.eqHash}\``,
+	],
 ].filter(Boolean);
 
 for (const row of rows) {
