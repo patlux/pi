@@ -6,12 +6,12 @@
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Provider } from "@earendil-works/pi-ai";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import type { KeyId } from "@earendil-works/pi-tui";
 import type { createJiti } from "jiti";
-import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, getPackageDir, isBunBinary, isBundledNode, isBunRuntime } from "../../config.ts";
 import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
@@ -69,6 +69,178 @@ let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
 function getVirtualModules(): Promise<Record<string, unknown>> {
 	virtualModulesPromise ??= import("./virtual-modules.ts").then((module) => module.VIRTUAL_MODULES);
 	return virtualModulesPromise;
+}
+
+interface BunPluginBuild {
+	module(specifier: string, callback: () => { exports: unknown; loader: "object" }): void;
+}
+
+interface BunGlobalWithPlugin {
+	plugin?: (plugin: { name: string; setup: (build: BunPluginBuild) => void }) => void;
+}
+
+let bunHostModulesRegistered = false;
+const bunLoadedFiles = new Set<string>();
+const bunLoadedRelativeDirs = new Set<string>();
+const RELATIVE_IMPORT_RE = /(?:from\s*["']\.|import\s*\(\s*["']\.|require\s*\(\s*["']\.|import\s*["']\.)/;
+
+function createLazyHostModuleLoaders(): ReadonlyArray<readonly [string, () => unknown]> {
+	const makeCachedLoader = (resolvedPath: string): (() => unknown) => {
+		let cached: unknown;
+		let loaded = false;
+		return () => {
+			if (!loaded) {
+				cached = require(resolvedPath);
+				loaded = true;
+			}
+			return cached;
+		};
+	};
+
+	if (isBundledNode) {
+		// In the esbuild code-split bundle, load each host module from its dedicated
+		// bundle facade so extensions share exact chunk singletons and class identities
+		// with cli-runtime while staying strictly lazy per imported specifier.
+		const bundleDir = path.join(getPackageDir(), "dist", "bundle");
+		const loadTypebox = makeCachedLoader(path.join(bundleDir, "vm-typebox.js"));
+		const loadTypeboxCompile = makeCachedLoader(path.join(bundleDir, "vm-typebox-compile.js"));
+		const loadTypeboxValue = makeCachedLoader(path.join(bundleDir, "vm-typebox-value.js"));
+		const loadPiAgentCore = makeCachedLoader(path.join(bundleDir, "vm-pi-agent-core.js"));
+		const loadPiTui = makeCachedLoader(path.join(bundleDir, "vm-pi-tui.js"));
+		const loadPiAiExtensionView = makeCachedLoader(path.join(bundleDir, "vm-pi-ai.js"));
+		const loadPiAiModels = makeCachedLoader(path.join(bundleDir, "vm-pi-ai-models.js"));
+		const loadPiAiOauth = makeCachedLoader(path.join(bundleDir, "vm-pi-ai-oauth.js"));
+		const loadPiAiProviders = makeCachedLoader(path.join(bundleDir, "vm-pi-ai-providers.js"));
+		const loadPiCodingAgent = makeCachedLoader(path.join(bundleDir, "index.js"));
+		return [
+			["typebox", loadTypebox],
+			["typebox/compile", loadTypeboxCompile],
+			["typebox/value", loadTypeboxValue],
+			["@sinclair/typebox", loadTypebox],
+			["@sinclair/typebox/compile", loadTypeboxCompile],
+			["@sinclair/typebox/value", loadTypeboxValue],
+			["@earendil-works/pi-agent-core", loadPiAgentCore],
+			["@earendil-works/pi-tui", loadPiTui],
+			["@earendil-works/pi-ai", loadPiAiExtensionView],
+			["@earendil-works/pi-ai/compat", loadPiAiExtensionView],
+			["@earendil-works/pi-ai/models", loadPiAiModels],
+			["@earendil-works/pi-ai/oauth", loadPiAiOauth],
+			["@earendil-works/pi-ai/providers/all", loadPiAiProviders],
+			["@earendil-works/pi-coding-agent", loadPiCodingAgent],
+			["@mariozechner/pi-agent-core", loadPiAgentCore],
+			["@mariozechner/pi-tui", loadPiTui],
+			["@mariozechner/pi-ai", loadPiAiExtensionView],
+			["@mariozechner/pi-ai/compat", loadPiAiExtensionView],
+			["@mariozechner/pi-ai/models", loadPiAiModels],
+			["@mariozechner/pi-ai/oauth", loadPiAiOauth],
+			["@mariozechner/pi-ai/providers/all", loadPiAiProviders],
+			["@mariozechner/pi-coding-agent", loadPiCodingAgent],
+		];
+	}
+
+	// Resolve BEFORE Bun.plugin registers bare-specifier `build.module` hooks so Bun
+	// returns real on-disk paths and lazy synchronous `require(resolved)` never
+	// recurses or deadlocks on mutual module evaluation. Use `Bun.resolveSync` so
+	// ESM-only `"exports"` maps resolve cleanly in installed npm/Nix layouts too.
+	const loaderDir = path.dirname(fileURLToPath(import.meta.url));
+	const bunGlobal = (globalThis as { Bun?: { resolveSync?: (specifier: string, parent: string) => string } }).Bun;
+	const resolveHost = (specifier: string): string =>
+		typeof bunGlobal?.resolveSync === "function"
+			? bunGlobal.resolveSync(specifier, loaderDir)
+			: require.resolve(specifier);
+	const typeboxPath = resolveHost("typebox");
+	const typeboxCompilePath = resolveHost("typebox/compile");
+	const typeboxValuePath = resolveHost("typebox/value");
+	const piAgentCorePath = resolveHost("@earendil-works/pi-agent-core");
+	const piTuiPath = resolveHost("@earendil-works/pi-tui");
+	const piAiCompatPath = resolveHost("@earendil-works/pi-ai/compat");
+	const piAiModelsPath = resolveHost("@earendil-works/pi-ai/models");
+	const piAiOauthPath = resolveHost("@earendil-works/pi-ai/oauth");
+	const piAiProvidersPath = resolveHost("@earendil-works/pi-ai/providers/all");
+	const piCodingAgentPath = path.resolve(loaderDir, "..", "..", "index.js");
+
+	const loadTypebox = makeCachedLoader(typeboxPath);
+	const loadTypeboxCompile = makeCachedLoader(typeboxCompilePath);
+	const loadTypeboxValue = makeCachedLoader(typeboxValuePath);
+	const loadPiAgentCore = makeCachedLoader(piAgentCorePath);
+	const loadPiTui = makeCachedLoader(piTuiPath);
+	const loadPiAiCompat = makeCachedLoader(piAiCompatPath);
+	let piAiExtensionViewCached: Record<string, unknown> | undefined;
+	const loadPiAiExtensionView = (): Record<string, unknown> => {
+		if (!piAiExtensionViewCached) {
+			const compat = loadPiAiCompat() as Record<string, unknown>;
+			const tb = loadTypebox() as { Type: { Unsafe: (schema: Record<string, unknown>) => unknown } };
+			const StringEnum = (values: readonly string[], options?: { description?: string; default?: string }) =>
+				tb.Type.Unsafe({
+					type: "string",
+					enum: values,
+					...(options?.description && { description: options.description }),
+					...(options?.default && { default: options.default }),
+				});
+			piAiExtensionViewCached = { ...compat, Type: tb.Type, StringEnum };
+		}
+		return piAiExtensionViewCached;
+	};
+	const loadPiAiModels = makeCachedLoader(piAiModelsPath);
+	const loadPiAiOauth = makeCachedLoader(piAiOauthPath);
+	const loadPiAiProviders = makeCachedLoader(piAiProvidersPath);
+	const loadPiCodingAgent = makeCachedLoader(piCodingAgentPath);
+
+	return [
+		["typebox", loadTypebox],
+		["typebox/compile", loadTypeboxCompile],
+		["typebox/value", loadTypeboxValue],
+		["@sinclair/typebox", loadTypebox],
+		["@sinclair/typebox/compile", loadTypeboxCompile],
+		["@sinclair/typebox/value", loadTypeboxValue],
+		["@earendil-works/pi-agent-core", loadPiAgentCore],
+		["@earendil-works/pi-tui", loadPiTui],
+		["@earendil-works/pi-ai", loadPiAiExtensionView],
+		["@earendil-works/pi-ai/compat", loadPiAiExtensionView],
+		["@earendil-works/pi-ai/models", loadPiAiModels],
+		["@earendil-works/pi-ai/oauth", loadPiAiOauth],
+		["@earendil-works/pi-ai/providers/all", loadPiAiProviders],
+		["@earendil-works/pi-coding-agent", loadPiCodingAgent],
+		["@mariozechner/pi-agent-core", loadPiAgentCore],
+		["@mariozechner/pi-tui", loadPiTui],
+		["@mariozechner/pi-ai", loadPiAiExtensionView],
+		["@mariozechner/pi-ai/compat", loadPiAiExtensionView],
+		["@mariozechner/pi-ai/models", loadPiAiModels],
+		["@mariozechner/pi-ai/oauth", loadPiAiOauth],
+		["@mariozechner/pi-ai/providers/all", loadPiAiProviders],
+		["@mariozechner/pi-coding-agent", loadPiCodingAgent],
+	];
+}
+
+function getBunPluginApi(): BunGlobalWithPlugin["plugin"] | undefined {
+	if (!isBunRuntime || isBunBinary || isNodeSeaBinary || isTypeScriptSourceRuntime) return undefined;
+	const bun = (globalThis as { Bun?: BunGlobalWithPlugin }).Bun;
+	return typeof bun?.plugin === "function" ? bun.plugin.bind(bun) : undefined;
+}
+
+async function ensureBunHostModulesPlugin(): Promise<boolean> {
+	if (bunHostModulesRegistered) return true;
+	const registerPlugin = getBunPluginApi();
+	if (!registerPlugin) return false;
+	const loaders = createLazyHostModuleLoaders();
+	registerPlugin({
+		name: "pi-extension-host-modules",
+		setup(build) {
+			for (const [specifier, load] of loaders) {
+				build.module(specifier, () => ({ exports: load(), loader: "object" }));
+			}
+		},
+	});
+	bunHostModulesRegistered = true;
+	return true;
+}
+
+function fileHasRelativeImports(filePath: string): boolean {
+	try {
+		return RELATIVE_IMPORT_RE.test(fs.readFileSync(filePath, "utf8"));
+	} catch {
+		return true;
+	}
 }
 
 /**
@@ -624,21 +796,51 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		}
 	}
 
+	const canonical = canonicalizePath(extensionPath);
+
+	// Under Bun, register lazy host singletons via Bun.plugin(build.module) and load
+	// first-time extensions with Bun's native Zig TS/JS loader, skipping jiti + Babel and
+	// avoiding eager evaluation of unused host namespaces (e.g. typebox/compile, typebox/value).
+	// Reloads of an already-loaded file and sibling files sharing relative local modules fall back
+	// to jiti so moduleCache: false / extension-local isolation semantics remain identical.
+	if (getBunPluginApi() && !bunLoadedFiles.has(canonical)) {
+		const hasRelative = fileHasRelativeImports(canonical);
+		const dir = path.dirname(canonical);
+		if ((!hasRelative || !bunLoadedRelativeDirs.has(dir)) && (await ensureBunHostModulesPlugin())) {
+			bunLoadedFiles.add(canonical);
+			if (hasRelative) bunLoadedRelativeDirs.add(dir);
+			const mod = (await import(pathToFileURL(canonical).href)) as { default?: unknown };
+			const factory = (mod.default ?? mod) as ExtensionFactory;
+			if (typeof factory !== "function") {
+				return undefined;
+			}
+			if (isCurrentCacheToken(cacheToken)) {
+				extensionCache.set(extensionPath, factory);
+			}
+			return factory;
+		}
+	}
+
 	const createJitiImpl = await getCreateJiti();
 	// Compiled binaries and the bundled Node distribution use embedded modules.
 	// Source TypeScript reuses host modules and root tsconfig paths. Unbundled
 	// Node builds use dist aliases and do not need the bundled virtual modules.
-	const resolutionOptions = usesEmbeddedModules
-		? { virtualModules: await getVirtualModules(), tryNative: false }
-		: isTypeScriptSourceRuntime
-			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
-			: { alias: getAliases() };
+	const resolutionOptions =
+		usesEmbeddedModules || isBunRuntime
+			? {
+					virtualModules: await getVirtualModules(),
+					tryNative: false,
+					...(isTypeScriptSourceRuntime ? { tsconfigPaths: true } : {}),
+				}
+			: isTypeScriptSourceRuntime
+				? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
+				: { alias: getAliases() };
 	const jiti = createJitiImpl(import.meta.url, {
 		moduleCache: false,
 		...resolutionOptions,
 	});
 
-	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
+	const module = await jiti.import(canonical, { default: true });
 	const factory = module as ExtensionFactory;
 	if (typeof factory !== "function") {
 		return undefined;

@@ -1,8 +1,8 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "fs";
 import ignore from "ignore";
 import { basename, dirname, join, relative, resolve, sep } from "path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
-import { parseFrontmatter } from "../utils/frontmatter.ts";
+import { parseFrontmatterOnly } from "../utils/frontmatter.ts";
 import { isPathWithin, resolvePath } from "../utils/paths.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { createSyntheticSourceInfo, getResourcePathKey, type SourceInfo } from "./source-info.ts";
@@ -44,13 +44,38 @@ function prefixIgnorePattern(line: string, prefix: string): string | null {
 	return negated ? `!${prefixed}` : prefixed;
 }
 
-function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string): void {
+const SKILL_HEAD_BUFFER = Buffer.allocUnsafe(4096);
+
+function readSkillHead(filePath: string): string {
+	const fd = openSync(filePath, "r");
+	try {
+		const bytesRead = readSync(fd, SKILL_HEAD_BUFFER, 0, SKILL_HEAD_BUFFER.length, 0);
+		if (bytesRead === 0) return "";
+		const head = SKILL_HEAD_BUFFER.toString("utf-8", 0, bytesRead);
+		// If file fit completely in 4 KiB, doesn't start with frontmatter, or already contains the
+		// closing delimiter, we never need to read the markdown body at all.
+		if (
+			bytesRead < SKILL_HEAD_BUFFER.length ||
+			(!head.startsWith("---") && !head.startsWith("\uFEFF---")) ||
+			head.indexOf("\n---", 3) !== -1 ||
+			head.indexOf("\r---", 3) !== -1
+		) {
+			return head;
+		}
+	} finally {
+		closeSync(fd);
+	}
+	return readFileSync(filePath, "utf-8");
+}
+
+function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string, entryNames?: Set<string>): void {
 	const relativeDir = relative(rootDir, dir);
 	const prefix = relativeDir ? `${toPosixPath(relativeDir)}/` : "";
 
 	for (const filename of IGNORE_FILE_NAMES) {
+		if (entryNames && !entryNames.has(filename)) continue;
 		const ignorePath = join(dir, filename);
-		if (!existsSync(ignorePath)) continue;
+		if (!entryNames && !existsSync(ignorePath)) continue;
 		try {
 			const content = readFileSync(ignorePath, "utf-8");
 			const patterns = content
@@ -186,10 +211,12 @@ function loadSkillsFromDirInternal(
 
 	const root = rootDir ?? dir;
 	const ig = ignoreMatcher ?? ignore();
-	addIgnoreRules(ig, dir, root);
 
 	try {
 		const entries = readdirSync(dir, { withFileTypes: true });
+		const entryNames = new Set<string>();
+		for (const entry of entries) entryNames.add(entry.name);
+		addIgnoreRules(ig, dir, root, entryNames);
 
 		for (const entry of entries) {
 			if (entry.name !== "SKILL.md") {
@@ -283,7 +310,7 @@ function loadSkillFromFile(
 
 	let rawContent: string;
 	try {
-		rawContent = readFileSync(filePath, "utf-8");
+		rawContent = readSkillHead(filePath);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "failed to read skill file";
 		diagnostics.push({ type: "warning", message, path: filePath });
@@ -292,7 +319,7 @@ function loadSkillFromFile(
 
 	let frontmatter: SkillFrontmatter;
 	try {
-		({ frontmatter } = parseFrontmatter<SkillFrontmatter>(rawContent));
+		frontmatter = parseFrontmatterOnly<SkillFrontmatter>(rawContent);
 	} catch (error) {
 		if (isDeclaredSkill) {
 			const message = error instanceof Error ? error.message : "failed to parse skill file";

@@ -37,6 +37,28 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import {
+	NATIVE_POOL_NONE,
+	NATIVE_ROW_FLAG_BOOL_VAL,
+	NATIVE_ROW_FLAG_HAS_DETAILS,
+	NATIVE_ROW_FLAG_HAS_DURATION,
+	NATIVE_ROW_FLAG_HAS_PARENT,
+	NATIVE_ROW_FLAG_HAS_TEXT,
+	NATIVE_ROW_FLAG_HAS_TEXT_KNOWN,
+	NATIVE_ROW_FLAG_PARENT_IS_PREV,
+	NATIVE_ROW_KIND_ASSISTANT,
+	NATIVE_ROW_KIND_COMPACTION,
+	NATIVE_ROW_KIND_CUSTOM,
+	NATIVE_ROW_KIND_CUSTOM_MSG,
+	NATIVE_ROW_KIND_FALLBACK,
+	NATIVE_ROW_KIND_TOOL_RESULT,
+	type NativeScannedSessionFileView,
+	type NativeScannedSessionInfo,
+	PACKED_ASSISTANT_DATA_BYTES,
+	PACKED_SESSION_ROW_BYTES,
+	scanSessionFileNative,
+	scanSessionInfosNativeBatch,
+} from "./native-session-scanner.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
 export interface SessionHeader {
@@ -621,15 +643,73 @@ const COLD_LINE_MIN_BYTES = 1536;
 const COLD_LINE_MIN_BYTES_FOR_DETAILS = 16 * 1024;
 const STREAM_DEHYDRATE_MIN_FILE_BYTES = 256 * 1024;
 const COLD_FAST_CUSTOM_MIN_BYTES = 128;
-const COLD_FAST_CUSTOM_MSG_MIN_BYTES = 256;
+const COLD_FAST_CUSTOM_MSG_MIN_BYTES = 128;
 const COLD_FAST_TOOL_RESULT_MIN_BYTES = 256;
-const COLD_FAST_ASSISTANT_MIN_BYTES = 16 * 1024;
+const COLD_FAST_ASSISTANT_MIN_BYTES = 256;
 const COLD_FD_IDLE_CLOSE_MS = 250;
 const SPAN_WINDOW_BYTES = 1024;
+const SHORT_STRING_INTERN_LIMIT = 128;
+
+const shortStringInternTable = new Map<string, string>();
+function internShortString(value: string): string {
+	if (value.length > 64) return value;
+	const existing = shortStringInternTable.get(value);
+	if (existing !== undefined) return existing;
+	if (shortStringInternTable.size >= SHORT_STRING_INTERN_LIMIT) {
+		shortStringInternTable.clear();
+	}
+	shortStringInternTable.set(value, value);
+	return value;
+}
 
 interface EntryByteSpan {
 	offset: number;
 	length: number;
+}
+
+/**
+ * Compact typed-array store mapping entry IDs to (offset, length) byte spans without allocating
+ * a per-entry `{ offset, length }` JS object (saves ~52k heap objects on giant sessions).
+ */
+class CompactSpanStore {
+	private offsets = new Float64Array(256);
+	private lengths = new Uint32Array(256);
+	private count = 0;
+	private indexById = new Map<string, number>();
+
+	set(id: string, offset: number, length: number): void {
+		let idx = this.indexById.get(id);
+		if (idx === undefined) {
+			idx = this.count++;
+			if (idx >= this.offsets.length) {
+				const nextCap = this.offsets.length * 2;
+				const nextOffsets = new Float64Array(nextCap);
+				nextOffsets.set(this.offsets);
+				this.offsets = nextOffsets;
+				const nextLengths = new Uint32Array(nextCap);
+				nextLengths.set(this.lengths);
+				this.lengths = nextLengths;
+			}
+			this.indexById.set(id, idx);
+		}
+		this.offsets[idx] = offset;
+		this.lengths[idx] = length;
+	}
+
+	get(id: string): EntryByteSpan | undefined {
+		const idx = this.indexById.get(id);
+		if (idx === undefined) return undefined;
+		return { offset: this.offsets[idx], length: this.lengths[idx] };
+	}
+
+	clear(): void {
+		this.count = 0;
+		this.indexById.clear();
+		if (this.offsets.length > 256) {
+			this.offsets = new Float64Array(256);
+			this.lengths = new Uint32Array(256);
+		}
+	}
 }
 
 interface ColdEntryReader {
@@ -642,11 +722,502 @@ interface ColdEntryRestorer {
 	restore: (fresh: SessionEntry) => void;
 }
 
+const COLD_KIND_NONE = 0;
+
+/**
+ * Columnar Structure-of-Arrays (SoA) store for unmaterialized cold session rows.
+ * Replaces ~52k per-entry JS objects + closures + duplicate Maps with dense TypedArrays (~3 MB
+ * total instead of ~27 MB of JS objects on giant 1 GB sessions) while preserving 100% lazy
+ * on-demand disk reads via `ColdEntryReader`.
+ */
+class ColdRowStore {
+	readonly offsets: Float64Array;
+	readonly lengths: Uint32Array;
+	readonly kinds: Uint8Array;
+	readonly flags: Uint8Array;
+	readonly parentPos: Int32Array;
+	readonly ids: Array<string | undefined>;
+	readonly tsMs: Float64Array;
+	readonly msgTs: Float64Array;
+	readonly auxIdx: Int32Array;
+
+	readonly asstApiIdx: Uint16Array;
+	readonly asstProvIdx: Uint16Array;
+	readonly asstModelIdx: Uint16Array;
+	readonly asstStopIdx: Uint16Array;
+	readonly asstUsageFlags: Uint8Array;
+	readonly asstUsage: Float64Array;
+	readonly asstReasoning: Float64Array;
+
+	readonly strPool: string[] = [];
+	toolCallIdBlob: Buffer | null = null;
+	toolCallIdOff: Uint32Array | null = null;
+	toolCallIdLen: Uint16Array | null = null;
+	parentOverrides: Map<number, string> | null = null;
+	tsOverrides: Map<number, string> | null = null;
+	toolDurations: Map<number, number> | null = null;
+	compactionFirstKept: Map<number, string> | null = null;
+	coldCount = 0;
+	readonly reader: ColdEntryReader;
+
+	constructor(rowCapacity: number, asstCapacity: number, reader: ColdEntryReader) {
+		this.offsets = new Float64Array(rowCapacity);
+		this.lengths = new Uint32Array(rowCapacity);
+		this.kinds = new Uint8Array(rowCapacity);
+		this.flags = new Uint8Array(rowCapacity);
+		this.parentPos = new Int32Array(rowCapacity);
+		this.parentPos.fill(-1);
+		this.ids = new Array<string | undefined>(rowCapacity);
+		this.tsMs = new Float64Array(rowCapacity);
+		this.tsMs.fill(Number.NaN);
+		this.msgTs = new Float64Array(rowCapacity);
+		this.msgTs.fill(Number.NaN);
+		this.auxIdx = new Int32Array(rowCapacity);
+		this.auxIdx.fill(-1);
+
+		this.asstApiIdx = new Uint16Array(asstCapacity);
+		this.asstProvIdx = new Uint16Array(asstCapacity);
+		this.asstModelIdx = new Uint16Array(asstCapacity);
+		this.asstStopIdx = new Uint16Array(asstCapacity);
+		this.asstUsageFlags = new Uint8Array(asstCapacity);
+		this.asstUsage = new Float64Array(asstCapacity * 10);
+		this.asstReasoning = new Float64Array(asstCapacity);
+		this.reader = reader;
+	}
+
+	getToolCallId(pos: number): string {
+		if (this.toolCallIdBlob && this.toolCallIdOff && this.toolCallIdLen) {
+			const len = this.toolCallIdLen[pos]!;
+			if (len > 0) {
+				const off = this.toolCallIdOff[pos]!;
+				return this.toolCallIdBlob.toString("utf8", off, off + len);
+			}
+		}
+		const fresh = this.readFresh(pos);
+		if (fresh && fresh.type === "message" && fresh.message.role === "toolResult") {
+			return fresh.message.toolCallId;
+		}
+		return "";
+	}
+
+	setParentOverride(pos: number, parentId: string): void {
+		if (!this.parentOverrides) this.parentOverrides = new Map();
+		this.parentOverrides.set(pos, parentId);
+	}
+
+	setTsOverride(pos: number, ts: string): void {
+		if (!this.tsOverrides) this.tsOverrides = new Map();
+		this.tsOverrides.set(pos, ts);
+	}
+
+	setToolDuration(pos: number, durationMs: number): void {
+		if (!this.toolDurations) this.toolDurations = new Map();
+		this.toolDurations.set(pos, durationMs);
+	}
+
+	setCompactionFirstKept(pos: number, firstKeptId: string): void {
+		if (!this.compactionFirstKept) this.compactionFirstKept = new Map();
+		this.compactionFirstKept.set(pos, firstKeptId);
+	}
+
+	getParentId(pos: number): string | null {
+		const p = this.parentPos[pos]!;
+		if (p >= 0) return this.ids[p] ?? null;
+		if (p === -2) return this.parentOverrides?.get(pos) ?? null;
+		return null;
+	}
+
+	getParentPos(pos: number, idToPos: Map<string, number>): number {
+		const p = this.parentPos[pos]!;
+		if (p >= 0) return p;
+		if (p === -2) {
+			const pid = this.parentOverrides?.get(pos);
+			if (pid !== undefined) {
+				const resolved = idToPos.get(pid);
+				if (resolved !== undefined) {
+					this.parentPos[pos] = resolved;
+					return resolved;
+				}
+			}
+		}
+		return -1;
+	}
+
+	getTimestamp(pos: number): string {
+		const ms = this.tsMs[pos]!;
+		if (!Number.isNaN(ms)) return new Date(ms).toISOString();
+		return this.tsOverrides?.get(pos) ?? "";
+	}
+
+	readFresh(pos: number): SessionEntry | null {
+		const id = this.ids[pos];
+		if (!id) return null;
+		return this.reader.read(id, { offset: this.offsets[pos]!, length: this.lengths[pos]! });
+	}
+
+	materializeEntry(pos: number): SessionEntry | null {
+		const fresh = this.readFresh(pos);
+		if (!fresh) return null;
+		const fl = this.flags[pos]!;
+		if (
+			this.kinds[pos] === NATIVE_ROW_KIND_ASSISTANT &&
+			(fl & NATIVE_ROW_FLAG_HAS_TEXT_KNOWN) !== 0 &&
+			fresh.type === "message" &&
+			fresh.message.role === "assistant"
+		) {
+			// Clone before attaching the lazy content getter so we never mutate the object cached in
+			// ColdEntryReader (which would cause getColdMsgContent -> readColdFresh to recurse).
+			const msg = { ...fresh.message } as unknown as ColdTarget;
+			attachColdRef(
+				msg,
+				this.reader,
+				this.ids[pos]!,
+				this.offsets[pos]!,
+				this.lengths[pos]!,
+				(fl & NATIVE_ROW_FLAG_HAS_TEXT) !== 0,
+			);
+			Object.defineProperty(msg, "content", COLD_MSG_CONTENT_DESC);
+			return { ...fresh, message: msg as unknown as AssistantMessage };
+		}
+		return fresh;
+	}
+
+	buildUsage(asstIdx: number): Usage {
+		const base = asstIdx * 10;
+		const u = this.asstUsage;
+		const uflags = this.asstUsageFlags[asstIdx]!;
+		const cost: Usage["cost"] = {
+			input: u[base + 5]!,
+			output: u[base + 6]!,
+			cacheRead: u[base + 7]!,
+			cacheWrite: u[base + 8]!,
+			total: u[base + 9]!,
+		};
+		if ((uflags & 4) !== 0) {
+			(cost as { totalFromProvider?: boolean }).totalFromProvider = true;
+		}
+		const usage: Usage = {
+			input: u[base]!,
+			output: u[base + 1]!,
+			cacheRead: u[base + 2]!,
+			cacheWrite: u[base + 3]!,
+			totalTokens: u[base + 4]!,
+			cost,
+		};
+		if ((uflags & 2) !== 0) {
+			usage.reasoning = this.asstReasoning[asstIdx]!;
+		}
+		if ((uflags & 1) !== 0) {
+			(usage as { costUnavailable?: boolean }).costUnavailable = true;
+		}
+		return usage;
+	}
+
+	buildShell(pos: number): SessionEntry {
+		const kind = this.kinds[pos]!;
+		if (kind === NATIVE_ROW_KIND_CUSTOM) {
+			return new ColdCustomEntryShell(this, pos) as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_CUSTOM_MSG) {
+			return new ColdCustomMessageEntryShell(this, pos) as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_TOOL_RESULT) {
+			return new ColdToolResultEntryShell(this, pos) as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_ASSISTANT) {
+			return new ColdAssistantEntryShell(this, pos) as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_COMPACTION) {
+			return new ColdCompactionEntryShell(this, pos) as unknown as SessionEntry;
+		}
+		const fresh = this.readFresh(pos);
+		if (fresh) return fresh;
+		throw new Error(`Invalid cold row kind ${kind} at position ${pos}`);
+	}
+}
+
+class ColdCustomEntryShell {
+	readonly type = "custom" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get id(): string {
+		return this._store.ids[this._pos]!;
+	}
+	get parentId(): string | null {
+		return this._store.getParentId(this._pos);
+	}
+	get timestamp(): string {
+		return this._store.getTimestamp(this._pos);
+	}
+	get customType(): string {
+		return this._store.strPool[this._store.auxIdx[this._pos]!]!;
+	}
+	get data(): unknown {
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "custom" ? fresh.data : undefined;
+	}
+	toJSON(): unknown {
+		return this._store.readFresh(this._pos);
+	}
+}
+
+class ColdCustomMessageEntryShell {
+	readonly type = "custom_message" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get id(): string {
+		return this._store.ids[this._pos]!;
+	}
+	get parentId(): string | null {
+		return this._store.getParentId(this._pos);
+	}
+	get timestamp(): string {
+		return this._store.getTimestamp(this._pos);
+	}
+	get customType(): string {
+		return this._store.strPool[this._store.auxIdx[this._pos]!]!;
+	}
+	get display(): boolean {
+		return (this._store.flags[this._pos]! & NATIVE_ROW_FLAG_BOOL_VAL) !== 0;
+	}
+	get content(): string | (TextContent | ImageContent)[] {
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "custom_message" ? fresh.content : [];
+	}
+	get details(): unknown {
+		if ((this._store.flags[this._pos]! & NATIVE_ROW_FLAG_HAS_DETAILS) === 0) return undefined;
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "custom_message" ? fresh.details : undefined;
+	}
+	toJSON(): unknown {
+		return this._store.readFresh(this._pos);
+	}
+}
+
+class ColdToolResultMessageShell {
+	readonly role = "toolResult" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get toolName(): string {
+		return this._store.strPool[this._store.auxIdx[this._pos]!]!;
+	}
+	get toolCallId(): string {
+		return this._store.getToolCallId(this._pos);
+	}
+	get content(): (TextContent | ImageContent)[] {
+		const fresh = this._store.readFresh(this._pos);
+		if (fresh && fresh.type === "message" && fresh.message.role === "toolResult") {
+			return fresh.message.content;
+		}
+		return [];
+	}
+	get details(): unknown {
+		if ((this._store.flags[this._pos]! & NATIVE_ROW_FLAG_HAS_DETAILS) === 0) return undefined;
+		const fresh = this._store.readFresh(this._pos);
+		if (fresh && fresh.type === "message" && fresh.message.role === "toolResult") {
+			return fresh.message.details;
+		}
+		return undefined;
+	}
+	get isError(): boolean {
+		return (this._store.flags[this._pos]! & NATIVE_ROW_FLAG_BOOL_VAL) !== 0;
+	}
+	get durationMs(): number | undefined {
+		if ((this._store.flags[this._pos]! & NATIVE_ROW_FLAG_HAS_DURATION) === 0) return undefined;
+		return this._store.toolDurations?.get(this._pos);
+	}
+	get timestamp(): number {
+		return this._store.msgTs[this._pos]!;
+	}
+	toJSON(): unknown {
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "message" ? fresh.message : undefined;
+	}
+}
+
+class ColdToolResultEntryShell {
+	readonly type = "message" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	private _msg: ColdToolResultMessageShell | undefined;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get id(): string {
+		return this._store.ids[this._pos]!;
+	}
+	get parentId(): string | null {
+		return this._store.getParentId(this._pos);
+	}
+	get timestamp(): string {
+		return this._store.getTimestamp(this._pos);
+	}
+	get message(): ColdToolResultMessageShell {
+		if (!this._msg) this._msg = new ColdToolResultMessageShell(this._store, this._pos);
+		return this._msg;
+	}
+	toJSON(): unknown {
+		return this._store.readFresh(this._pos);
+	}
+}
+
+class ColdAssistantMessageShell {
+	readonly role = "assistant" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	private _usage: Usage | undefined;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get api(): string {
+		const a = this._store.auxIdx[this._pos]!;
+		return this._store.strPool[this._store.asstApiIdx[a]!]!;
+	}
+	get provider(): string {
+		const a = this._store.auxIdx[this._pos]!;
+		return this._store.strPool[this._store.asstProvIdx[a]!]!;
+	}
+	get model(): string {
+		const a = this._store.auxIdx[this._pos]!;
+		return this._store.strPool[this._store.asstModelIdx[a]!]!;
+	}
+	get stopReason(): string {
+		const a = this._store.auxIdx[this._pos]!;
+		return this._store.strPool[this._store.asstStopIdx[a]!]!;
+	}
+	get usage(): Usage {
+		if (!this._usage) {
+			this._usage = this._store.buildUsage(this._store.auxIdx[this._pos]!);
+		}
+		return this._usage;
+	}
+	get timestamp(): number {
+		return this._store.msgTs[this._pos]!;
+	}
+	get content(): AssistantMessage["content"] {
+		const fresh = this._store.readFresh(this._pos);
+		if (fresh && fresh.type === "message" && fresh.message.role === "assistant") {
+			return fresh.message.content;
+		}
+		return [];
+	}
+	getHasText(): boolean | undefined {
+		const fl = this._store.flags[this._pos]!;
+		if ((fl & NATIVE_ROW_FLAG_HAS_TEXT_KNOWN) === 0) return undefined;
+		return (fl & NATIVE_ROW_FLAG_HAS_TEXT) !== 0;
+	}
+	toJSON(): unknown {
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "message" ? fresh.message : undefined;
+	}
+}
+
+class ColdAssistantEntryShell {
+	readonly type = "message" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	private _msg: ColdAssistantMessageShell | undefined;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get id(): string {
+		return this._store.ids[this._pos]!;
+	}
+	get parentId(): string | null {
+		return this._store.getParentId(this._pos);
+	}
+	get timestamp(): string {
+		return this._store.getTimestamp(this._pos);
+	}
+	get message(): ColdAssistantMessageShell {
+		if (!this._msg) this._msg = new ColdAssistantMessageShell(this._store, this._pos);
+		return this._msg;
+	}
+	toJSON(): unknown {
+		return this._store.readFresh(this._pos);
+	}
+}
+
+class ColdCompactionEntryShell {
+	readonly type = "compaction" as const;
+	private readonly _store: ColdRowStore;
+	private readonly _pos: number;
+	private _usage: Usage | undefined;
+	constructor(store: ColdRowStore, pos: number) {
+		this._store = store;
+		this._pos = pos;
+	}
+	get id(): string {
+		return this._store.ids[this._pos]!;
+	}
+	get parentId(): string | null {
+		return this._store.getParentId(this._pos);
+	}
+	get timestamp(): string {
+		return this._store.getTimestamp(this._pos);
+	}
+	get firstKeptEntryId(): string {
+		return this._store.compactionFirstKept?.get(this._pos) ?? "";
+	}
+	get tokensBefore(): number {
+		return this._store.msgTs[this._pos]!;
+	}
+	get summary(): string {
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "compaction" ? fresh.summary : "";
+	}
+	get details(): unknown {
+		if ((this._store.flags[this._pos]! & NATIVE_ROW_FLAG_HAS_DETAILS) === 0) return undefined;
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "compaction" ? fresh.details : undefined;
+	}
+	get usage(): Usage | undefined {
+		const a = this._store.auxIdx[this._pos]!;
+		if (a < 0) return undefined;
+		if (!this._usage) this._usage = this._store.buildUsage(a);
+		return this._usage;
+	}
+	get fromHook(): boolean | undefined {
+		if ((this._store.flags[this._pos]! & NATIVE_ROW_FLAG_HAS_DETAILS) === 0) return undefined;
+		return (this._store.flags[this._pos]! & NATIVE_ROW_FLAG_BOOL_VAL) !== 0;
+	}
+	get systemMessage(): SystemMessage | undefined {
+		if ((this._store.flags[this._pos]! & NATIVE_ROW_FLAG_HAS_TEXT) === 0) return undefined;
+		const fresh = this._store.readFresh(this._pos);
+		return fresh && fresh.type === "compaction" ? fresh.systemMessage : undefined;
+	}
+	toJSON(): unknown {
+		return this._store.readFresh(this._pos);
+	}
+}
+
 interface LoadedSessionFile {
-	entries: FileEntry[];
-	spans: Map<string, EntryByteSpan>;
+	entries: Array<FileEntry | null>;
+	spans: CompactSpanStore;
 	restorers: Map<string, ColdEntryRestorer>;
 	coldFastIds: Set<string>;
+	coldStore?: ColdRowStore;
+	idToPos?: Map<string, number>;
+	labelsById?: Map<string, string>;
+	labelTimestampsById?: Map<string, string>;
+	cachedSessionName?: string;
+	leafId?: string | null;
+	hasOnlyLeadingHeader?: boolean;
 	fileBytes: number;
 }
 
@@ -655,7 +1226,9 @@ const COLD_REF = Symbol("pi.coldRef");
 interface ColdFastRef {
 	reader: ColdEntryReader;
 	id: string;
-	span: EntryByteSpan;
+	offset: number;
+	length: number;
+	hasText?: boolean;
 }
 
 type ColdTarget = Record<PropertyKey, unknown>;
@@ -669,18 +1242,42 @@ function makeColdOwnProp(target: ColdTarget, key: string, value: unknown): void 
 	});
 }
 
-function attachColdRef(target: ColdTarget, reader: ColdEntryReader, id: string, span: EntryByteSpan): void {
+function attachColdRef(
+	target: ColdTarget,
+	reader: ColdEntryReader,
+	id: string,
+	offset: number,
+	length: number,
+	hasText?: boolean,
+): void {
 	Object.defineProperty(target, COLD_REF, {
-		value: { reader, id, span } satisfies ColdFastRef,
+		value: { reader, id, offset, length, hasText } satisfies ColdFastRef,
 		enumerable: false,
 		writable: false,
 		configurable: true,
 	});
 }
 
+/**
+ * Returns the precomputed `hasTextContent` boolean for a cold assistant message without
+ * triggering a synchronous disk read, or `undefined` when the message is hot, mutated,
+ * or had ambiguous/spanning content that requires normal inspection.
+ */
+export function getColdAssistantHasText(message: unknown): boolean | undefined {
+	if (typeof message !== "object" || message === null) return undefined;
+	if (message instanceof ColdAssistantMessageShell) {
+		return message.getHasText();
+	}
+	const target = message as ColdTarget;
+	const ref = target[COLD_REF] as ColdFastRef | undefined;
+	if (!ref || ref.hasText === undefined) return undefined;
+	const desc = Object.getOwnPropertyDescriptor(target, "content");
+	return desc?.get === getColdMsgContent ? ref.hasText : undefined;
+}
+
 function readColdFresh(target: ColdTarget): SessionEntry | null {
 	const ref = target[COLD_REF] as ColdFastRef | undefined;
-	return ref ? ref.reader.read(ref.id, ref.span) : null;
+	return ref ? ref.reader.read(ref.id, { offset: ref.offset, length: ref.length }) : null;
 }
 
 function getColdCustomData(this: ColdTarget): unknown {
@@ -730,6 +1327,8 @@ function getColdMsgContent(this: ColdTarget): unknown {
 	return fresh && fresh.type === "message" ? (fresh.message as unknown as Record<string, unknown>).content : undefined;
 }
 function setColdMsgContent(this: ColdTarget, value: unknown): void {
+	const ref = this[COLD_REF] as ColdFastRef | undefined;
+	if (ref) ref.hasText = undefined;
 	makeColdOwnProp(this, "content", value);
 }
 const COLD_MSG_CONTENT_DESC: PropertyDescriptor = Object.freeze({
@@ -1105,6 +1704,186 @@ function findUnescapedStringBoundary(buf: Buffer, searchStart: number, end: numb
  * Validates exact head/tail structure so own keys, property order, values, JSON.stringify,
  * and structuredClone match full JSON.parse() bit-for-bit, returning null on any deviation.
  */
+function skipJsonWs(buf: Buffer, i: number, end: number): number {
+	while (i < end) {
+		const b = buf[i];
+		if (b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) break;
+		i++;
+	}
+	return i;
+}
+
+function skipJsonString(buf: Buffer, openQuoteIdx: number, end: number): number {
+	let i = openQuoteIdx + 1;
+	while (i < end) {
+		const q = buf.indexOf(0x22, i);
+		if (q === -1 || q >= end) return -1;
+		let bs = 0;
+		for (let k = q - 1; k >= i && buf[k] === 0x5c; k--) bs++;
+		if ((bs & 1) === 0) return q;
+		i = q + 1;
+	}
+	return -1;
+}
+
+function skipJsonContainer(buf: Buffer, start: number, end: number): number {
+	let depth = 0;
+	let i = start;
+	while (i < end) {
+		const b = buf[i];
+		if (b === 0x22) {
+			const closeQ = skipJsonString(buf, i, end);
+			if (closeQ === -1) return -1;
+			i = closeQ + 1;
+			continue;
+		}
+		if (b === 0x7b || b === 0x5b) {
+			depth++;
+		} else if (b === 0x7d || b === 0x5d) {
+			depth--;
+			if (depth === 0) return i + 1;
+		}
+		i++;
+	}
+	return -1;
+}
+
+const NEEDLE_JSON_TEXT = Buffer.from('"text"');
+const NEEDLE_JSON_ESC_U = Buffer.from("\\u");
+
+/**
+ * Zero-allocation scan over the raw interior bytes of an assistant message's JSON `"content":[...]`
+ * array to compute `hasTextContent` (at least one `{ type: "text", text }` block with non-whitespace
+ * text). Returns `undefined` on any ambiguous unicode/non-ASCII-only text or unexpected structure
+ * so callers fall back to normal `msg.content` inspection with 100% equivalence.
+ */
+function scanAssistantContentHasText(buf: Buffer, start: number, end: number): boolean | undefined {
+	if (start >= end) return false;
+	// SIMD fast reject bounded strictly to [start, end).
+	const slice = buf.subarray(start, end);
+	if (slice.indexOf(NEEDLE_JSON_TEXT) === -1 && slice.indexOf(NEEDLE_JSON_ESC_U) === -1) {
+		return false;
+	}
+
+	let i = start;
+	let uncertain = false;
+	while (i < end) {
+		i = skipJsonWs(buf, i, end);
+		if (i >= end) break;
+		if (buf[i] !== 0x7b) return undefined;
+		i++;
+		let isTypeText = false;
+		let textState: 0 | 1 | 2 = 0;
+		while (i < end) {
+			i = skipJsonWs(buf, i, end);
+			if (i >= end) return undefined;
+			if (buf[i] === 0x7d) {
+				i++;
+				break;
+			}
+			if (buf[i] !== 0x22) return undefined;
+			const keyEnd = skipJsonString(buf, i, end);
+			if (keyEnd === -1) return undefined;
+			const keyLen = keyEnd - i - 1;
+			// Only keys of length 9..24 could encode "type"/"text" via \uXXXX escapes.
+			if (keyLen >= 9 && keyLen <= 24) {
+				const bsIdx = buf.indexOf(0x5c, i + 1);
+				if (bsIdx !== -1 && bsIdx < keyEnd) return undefined;
+			}
+			const isTypeKey =
+				keyLen === 4 && buf[i + 1] === 0x74 && buf[i + 2] === 0x79 && buf[i + 3] === 0x70 && buf[i + 4] === 0x65;
+			const isTextKey =
+				keyLen === 4 && buf[i + 1] === 0x74 && buf[i + 2] === 0x65 && buf[i + 3] === 0x78 && buf[i + 4] === 0x74;
+			i = skipJsonWs(buf, keyEnd + 1, end);
+			if (i >= end || buf[i] !== 0x3a) return undefined;
+			i = skipJsonWs(buf, i + 1, end);
+			if (i >= end) return undefined;
+			const vb = buf[i];
+			if (vb === 0x22) {
+				const valEnd = skipJsonString(buf, i, end);
+				if (valEnd === -1) return undefined;
+				if (isTypeKey) {
+					const valLen = valEnd - i - 1;
+					if (valLen >= 9 && valLen <= 24) {
+						const bsIdx = buf.indexOf(0x5c, i + 1);
+						if (bsIdx !== -1 && bsIdx < valEnd) return undefined;
+					}
+					isTypeText =
+						valLen === 4 &&
+						buf[i + 1] === 0x74 &&
+						buf[i + 2] === 0x65 &&
+						buf[i + 3] === 0x78 &&
+						buf[i + 4] === 0x74;
+				} else if (isTextKey) {
+					let state: 0 | 1 | 2 = 0;
+					for (let k = i + 1; k < valEnd; k++) {
+						const b = buf[k];
+						if (b === 0x5c) {
+							k++;
+							if (k >= valEnd) return undefined;
+							const esc = buf[k];
+							if (esc === 0x22 || esc === 0x5c || esc === 0x2f || esc === 0x62) {
+								state = 1;
+								break;
+							}
+							if (esc === 0x6e || esc === 0x72 || esc === 0x74 || esc === 0x66) {
+								continue;
+							}
+							state = 2;
+						} else if (b >= 0x21 && b <= 0x7e) {
+							state = 1;
+							break;
+						} else if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) {
+						} else {
+							state = 2;
+						}
+					}
+					textState = state;
+				}
+				i = valEnd + 1;
+			} else if (vb === 0x7b || vb === 0x5b) {
+				if (isTypeKey) isTypeText = false;
+				if (isTextKey) textState = 0;
+				i = skipJsonContainer(buf, i, end);
+				if (i === -1) return undefined;
+			} else {
+				if (isTypeKey) isTypeText = false;
+				if (isTextKey) textState = 0;
+				while (
+					i < end &&
+					buf[i] !== 0x2c &&
+					buf[i] !== 0x7d &&
+					buf[i] !== 0x20 &&
+					buf[i] !== 0x09 &&
+					buf[i] !== 0x0a &&
+					buf[i] !== 0x0d
+				) {
+					i++;
+				}
+			}
+			i = skipJsonWs(buf, i, end);
+			if (i < end && buf[i] === 0x2c) {
+				i++;
+			} else if (i >= end || buf[i] !== 0x7d) {
+				return undefined;
+			}
+		}
+		if (isTypeText) {
+			if (textState === 1) return true;
+			if (textState === 2) uncertain = true;
+		}
+		i = skipJsonWs(buf, i, end);
+		if (i < end) {
+			if (buf[i] === 0x2c) {
+				i++;
+			} else {
+				return undefined;
+			}
+		}
+	}
+	return uncertain ? undefined : false;
+}
+
 function tryParseColdEntryFast(
 	headBuf: Buffer,
 	headEnd: number,
@@ -1114,7 +1893,8 @@ function tryParseColdEntryFast(
 	fullBuf: Buffer | null,
 	fullEnd: number,
 	sawToolDetails: boolean,
-	span: EntryByteSpan,
+	offset: number,
+	length: number,
 	reader: ColdEntryReader,
 ): SessionEntry | null {
 	if (totalLength < COLD_FAST_CUSTOM_MIN_BYTES) return null;
@@ -1144,12 +1924,12 @@ function tryParseColdEntryFast(
 			const tail = parseIdParentTsTail(tailBuf, idIdx, tailEnd);
 			if (!tail) return null;
 
-			const entry: ColdTarget = { type: "custom", customType: ct.value };
+			const entry: ColdTarget = { type: "custom", customType: internShortString(ct.value) };
 			Object.defineProperty(entry, "data", COLD_CUSTOM_DATA_DESC);
 			entry.id = tail.id;
 			entry.parentId = tail.parentId;
 			entry.timestamp = tail.timestamp;
-			attachColdRef(entry, reader, tail.id, span);
+			attachColdRef(entry, reader, tail.id, offset, length);
 			return entry as unknown as SessionEntry;
 		}
 
@@ -1173,13 +1953,13 @@ function tryParseColdEntryFast(
 					if (boolParsed) {
 						const tail = parseIdParentTsTail(tailBuf, boolParsed.nextOffset, tailEnd);
 						if (tail) {
-							const entry: ColdTarget = { type: "custom_message", customType: ct.value };
+							const entry: ColdTarget = { type: "custom_message", customType: internShortString(ct.value) };
 							Object.defineProperty(entry, "content", COLD_CM_CONTENT_DESC);
 							entry.display = boolParsed.value;
 							entry.id = tail.id;
 							entry.parentId = tail.parentId;
 							entry.timestamp = tail.timestamp;
-							attachColdRef(entry, reader, tail.id, span);
+							attachColdRef(entry, reader, tail.id, offset, length);
 							return entry as unknown as SessionEntry;
 						}
 					}
@@ -1214,14 +1994,14 @@ function tryParseColdEntryFast(
 			const beforeDisp = fullBuf[contentStart + matchRel - 1];
 			if (beforeDisp !== 0x22 && beforeDisp !== 0x5d) return null;
 
-			const entry: ColdTarget = { type: "custom_message", customType: ct.value };
+			const entry: ColdTarget = { type: "custom_message", customType: internShortString(ct.value) };
 			Object.defineProperty(entry, "content", COLD_CM_CONTENT_DESC);
 			entry.display = display;
 			Object.defineProperty(entry, "details", COLD_CM_DETAILS_DESC);
 			entry.id = tail.id;
 			entry.parentId = tail.parentId;
 			entry.timestamp = tail.timestamp;
-			attachColdRef(entry, reader, tail.id, span);
+			attachColdRef(entry, reader, tail.id, offset, length);
 			return entry as unknown as SessionEntry;
 		}
 
@@ -1265,7 +2045,7 @@ function tryParseColdEntryFast(
 				Object.defineProperty(entry, "summary", COLD_COMPACTION_SUMMARY_DESC);
 				entry.firstKeptEntryId = firstKeptStr.value;
 				entry.tokensBefore = tokensParsed.value;
-				attachColdRef(entry, reader, idStr.value, span);
+				attachColdRef(entry, reader, idStr.value, offset, length);
 				return entry as unknown as SessionEntry;
 			}
 
@@ -1316,13 +2096,13 @@ function tryParseColdEntryFast(
 			if (hasSysMsg) {
 				Object.defineProperty(entry, "systemMessage", COLD_COMPACTION_SYSTEM_MSG_DESC);
 			}
-			attachColdRef(entry, reader, idStr.value, span);
+			attachColdRef(entry, reader, idStr.value, offset, length);
 			return entry as unknown as SessionEntry;
 		}
 		return null;
 	}
 
-	// 2. Message entries (type starts with 'm' = 0x6d: toolResult >= 256B, assistant >= 16KiB)
+	// 2. Message entries (type starts with 'm' = 0x6d: toolResult >= 256B, assistant >= 256B)
 	if (
 		typeByte === 0x6d &&
 		totalLength >= COLD_FAST_TOOL_RESULT_MIN_BYTES &&
@@ -1382,7 +2162,7 @@ function tryParseColdEntryFast(
 			const targetMsg: ColdTarget = {
 				role: "toolResult",
 				toolCallId: tcId.value,
-				toolName: toolName.value,
+				toolName: internShortString(toolName.value),
 			};
 			Object.defineProperty(targetMsg, "content", COLD_MSG_CONTENT_DESC);
 			if (hasDetails) {
@@ -1393,7 +2173,7 @@ function tryParseColdEntryFast(
 				targetMsg.durationMs = durationMs;
 			}
 			targetMsg.timestamp = msgTs.value;
-			attachColdRef(targetMsg, reader, idStr.value, span);
+			attachColdRef(targetMsg, reader, idStr.value, offset, length);
 			return {
 				type: "message",
 				id: idStr.value,
@@ -1403,14 +2183,22 @@ function tryParseColdEntryFast(
 			} as unknown as SessionEntry;
 		}
 
-		// 2b. Very large assistant message (>= 16 KiB)
+		// 2b. Assistant message (>= 256 B): skip JSON.parse on content array, keep lightweight tail metadata + usage.
 		if (
 			totalLength >= COLD_FAST_ASSISTANT_MIN_BYTES &&
 			bufferMatchesAt(headBuf, afterTs, headLimit, NEEDLE_ASST_ROLE)
 		) {
-			const apiIdx = tailBuf.subarray(0, tailEnd - 1).lastIndexOf(NEEDLE_ASST_API);
+			const contentStart = afterTs + NEEDLE_ASST_ROLE.length;
+			const tailLimit = tailEnd - 1;
+			const fastStart = Math.max(0, tailLimit - 1536);
+			const relApiIdx = tailBuf.subarray(fastStart, tailLimit).lastIndexOf(NEEDLE_ASST_API);
+			let apiIdx = relApiIdx !== -1 ? fastStart + relApiIdx : -1;
+			if (apiIdx === -1 && fastStart > 0) {
+				apiIdx = tailBuf.subarray(0, fastStart + NEEDLE_ASST_API.length).lastIndexOf(NEEDLE_ASST_API);
+			}
 			if (apiIdx === -1) return null;
-			const tailObj = parseTailObject(tailBuf, apiIdx + 2, tailEnd - 1);
+			if (fullBuf && apiIdx < contentStart) return null;
+			const tailObj = parseTailObject(tailBuf, apiIdx + 2, tailLimit);
 			if (
 				!tailObj ||
 				typeof tailObj.api !== "string" ||
@@ -1425,10 +2213,13 @@ function tryParseColdEntryFast(
 
 			const targetMsg: ColdTarget = { role: "assistant" };
 			Object.defineProperty(targetMsg, "content", COLD_MSG_CONTENT_DESC);
-			for (const [k, v] of Object.entries(tailObj)) {
-				targetMsg[k] = v;
+			for (const k in tailObj) {
+				const v = tailObj[k];
+				targetMsg[k] =
+					typeof v === "string" && k !== "responseId" && k !== "errorMessage" ? internShortString(v) : v;
 			}
-			attachColdRef(targetMsg, reader, idStr.value, span);
+			const hasText = fullBuf ? scanAssistantContentHasText(fullBuf, contentStart, apiIdx) : undefined;
+			attachColdRef(targetMsg, reader, idStr.value, offset, length, hasText);
 			return {
 				type: "message",
 				id: idStr.value,
@@ -1472,7 +2263,7 @@ function dehydrateZeroClosureEntry(entry: SessionEntry, span: EntryByteSpan, rea
 			dehydrated = true;
 		}
 		if (dehydrated) {
-			attachColdRef(target, reader, entry.id, span);
+			attachColdRef(target, reader, entry.id, span.offset, span.length);
 			return true;
 		}
 		return false;
@@ -1501,7 +2292,7 @@ function dehydrateZeroClosureEntry(entry: SessionEntry, span: EntryByteSpan, rea
 			dehydrated = true;
 		}
 		if (dehydrated) {
-			attachColdRef(target, reader, entry.id, span);
+			attachColdRef(target, reader, entry.id, span.offset, span.length);
 			return true;
 		}
 		return false;
@@ -1855,14 +2646,289 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+function loadSessionFileNativeColumnar(resolvedFilePath: string, reader: ColdEntryReader): LoadedSessionFile | null {
+	let fileSize: number;
+	try {
+		fileSize = statSync(resolvedFilePath).size;
+	} catch {
+		return null;
+	}
+	if (fileSize < STREAM_DEHYDRATE_MIN_FILE_BYTES) return null;
+
+	return scanSessionFileNative(resolvedFilePath, (view: NativeScannedSessionFileView): LoadedSessionFile | null => {
+		const headerLine = view.payloadBuf.toString("utf8", view.hdrOff, view.hdrOff + view.hdrLen);
+		const header = parseSessionEntryLine(headerLine);
+		if (
+			!header ||
+			header.type !== "session" ||
+			typeof (header as { id?: unknown }).id !== "string" ||
+			header.version !== CURRENT_SESSION_VERSION
+		) {
+			return null;
+		}
+
+		const rowCount = view.rowCount;
+		const asstCount = view.asstCount;
+		const dv = view.dv;
+		const payloadBuf = view.payloadBuf;
+
+		const entries: Array<FileEntry | null> = [header];
+		const coldStore = new ColdRowStore(rowCount + 1, asstCount, reader);
+		// Decode C-interned string pool once (~20-40 strings instead of ~95k per-row allocations).
+		let poolCursor = 0;
+		for (let k = 0; k < view.poolCount; k++) {
+			const slen = dv.getUint16(view.payOff + poolCursor, true);
+			poolCursor += 2;
+			coldStore.strPool.push(internShortString(payloadBuf.toString("utf8", poolCursor, poolCursor + slen)));
+			poolCursor += slen;
+		}
+		if (view.tcidLen > 0) {
+			coldStore.toolCallIdBlob = Buffer.from(payloadBuf.subarray(view.tcidOff, view.tcidOff + view.tcidLen));
+			coldStore.toolCallIdOff = new Uint32Array(rowCount + 1);
+			coldStore.toolCallIdLen = new Uint16Array(rowCount + 1);
+		}
+		const idToPos = new Map<string, number>();
+		const spans = new CompactSpanStore();
+		const restorers = new Map<string, ColdEntryRestorer>();
+		const coldFastIds = new Set<string>();
+		const labelsById = new Map<string, string>();
+		const labelTimestampsById = new Map<string, string>();
+		const rawRowToPos = new Int32Array(rowCount);
+		rawRowToPos.fill(-1);
+
+		let cachedSessionName: string | undefined;
+		let leafId: string | null = null;
+		let hasOnlyLeadingHeader = true;
+		let fallbackFd: number | null = null;
+		let fallbackReadBuf: Buffer | null = null;
+
+		try {
+			const rowsOff = view.rowsOff;
+			for (let i = 0; i < rowCount; i++) {
+				const r = rowsOff + i * PACKED_SESSION_ROW_BYTES;
+				const offset = Number(dv.getBigUint64(r, true));
+				const length = dv.getUint32(r + 8, true);
+				const kind = dv.getUint8(r + 12);
+
+				if (kind === NATIVE_ROW_KIND_FALLBACK) {
+					if (fallbackFd === null) {
+						fallbackFd = openSync(resolvedFilePath, "r");
+					}
+					if (!fallbackReadBuf || fallbackReadBuf.length < length) {
+						fallbackReadBuf = Buffer.allocUnsafe(Math.max(length, 4096));
+					}
+					let totalRead = 0;
+					while (totalRead < length) {
+						const br = readSync(fallbackFd, fallbackReadBuf, totalRead, length - totalRead, offset + totalRead);
+						if (br === 0) break;
+						totalRead += br;
+					}
+					if (totalRead !== length) continue;
+
+					let entry: FileEntry | null = null;
+					const trimmedEnd = length > 0 && fallbackReadBuf[length - 1] === 0x0d ? length - 1 : length;
+					if (length >= COLD_FAST_CUSTOM_MIN_BYTES) {
+						entry = tryParseColdEntryFast(
+							fallbackReadBuf,
+							trimmedEnd,
+							fallbackReadBuf,
+							trimmedEnd,
+							trimmedEnd,
+							fallbackReadBuf,
+							trimmedEnd,
+							false,
+							offset,
+							length,
+							reader,
+						);
+						if (entry) {
+							spans.set(entry.id, offset, length);
+							coldFastIds.add(entry.id);
+						}
+					}
+					if (!entry) {
+						entry = parseSessionEntryLine(fallbackReadBuf.toString("utf8", 0, length));
+						if (!entry) continue;
+						if (entry.type !== "session" && typeof entry.id === "string") {
+							spans.set(entry.id, offset, length);
+							const span: EntryByteSpan = { offset, length };
+							if (dehydrateZeroClosureEntry(entry, span, reader)) {
+								coldFastIds.add(entry.id);
+							} else if (length >= COLD_LINE_MIN_BYTES) {
+								const restorer = dehydrateSessionEntry(entry, span, reader);
+								if (restorer) {
+									restorers.set(entry.id, restorer);
+								}
+							}
+						}
+					}
+
+					const pos = entries.length;
+					entries.push(entry);
+					rawRowToPos[i] = pos;
+					if (entry.type === "session") {
+						hasOnlyLeadingHeader = false;
+						continue;
+					}
+					idToPos.set(entry.id, pos);
+					coldStore.ids[pos] = entry.id;
+					leafId = entry.id;
+					if (entry.type === "label") {
+						if (entry.label) {
+							labelsById.set(entry.targetId, entry.label);
+							labelTimestampsById.set(entry.targetId, entry.timestamp);
+						} else {
+							labelsById.delete(entry.targetId);
+							labelTimestampsById.delete(entry.targetId);
+						}
+					} else if (entry.type === "session_info") {
+						cachedSessionName = entry.name?.trim() || undefined;
+					}
+					continue;
+				}
+
+				const flags = dv.getUint8(r + 13);
+				const idLen = dv.getUint16(r + 14, true);
+				const idOff = dv.getUint32(r + 16, true);
+				const parentOff = dv.getUint32(r + 20, true);
+				const parentLen = dv.getUint16(r + 24, true);
+				const auxLen = dv.getUint16(r + 26, true);
+				const auxOff = dv.getUint32(r + 28, true);
+				const tsStrOff = dv.getUint32(r + 32, true);
+				const tsStrLen = dv.getUint16(r + 36, true);
+				const poolId = dv.getUint16(r + 38, true);
+				const tsMs = dv.getFloat64(r + 40, true);
+				const msgTs = dv.getFloat64(r + 48, true);
+				const durationMs = dv.getFloat64(r + 56, true);
+
+				const pos = entries.length;
+				entries.push(null);
+				rawRowToPos[i] = pos;
+
+				const id = payloadBuf.toString("utf8", idOff, idOff + idLen);
+				idToPos.set(id, pos);
+				leafId = id;
+
+				coldStore.offsets[pos] = offset;
+				coldStore.lengths[pos] = length;
+				coldStore.kinds[pos] = kind;
+				coldStore.flags[pos] = flags;
+				coldStore.ids[pos] = id;
+				coldStore.tsMs[pos] = tsMs;
+				coldStore.msgTs[pos] = msgTs;
+
+				if ((flags & NATIVE_ROW_FLAG_HAS_PARENT) !== 0) {
+					if ((flags & NATIVE_ROW_FLAG_PARENT_IS_PREV) !== 0) {
+						coldStore.parentPos[pos] = pos - 1;
+					} else {
+						const pid = payloadBuf.toString("utf8", parentOff, parentOff + parentLen);
+						const pPos = idToPos.get(pid);
+						if (pPos !== undefined) {
+							coldStore.parentPos[pos] = pPos;
+						} else {
+							coldStore.parentPos[pos] = -2;
+							coldStore.setParentOverride(pos, pid);
+						}
+					}
+				} else {
+					coldStore.parentPos[pos] = -1;
+				}
+
+				if (Number.isNaN(tsMs) && tsStrLen > 0) {
+					coldStore.setTsOverride(pos, payloadBuf.toString("utf8", tsStrOff, tsStrOff + tsStrLen));
+				}
+
+				if (kind === NATIVE_ROW_KIND_COMPACTION) {
+					if (auxLen > 0) {
+						coldStore.setCompactionFirstKept(pos, payloadBuf.toString("utf8", auxOff, auxOff + auxLen));
+					}
+				} else if (kind === NATIVE_ROW_KIND_TOOL_RESULT) {
+					coldStore.auxIdx[pos] = poolId;
+					if (coldStore.toolCallIdOff && coldStore.toolCallIdLen && auxLen > 0) {
+						coldStore.toolCallIdOff[pos] = auxOff;
+						coldStore.toolCallIdLen[pos] = auxLen;
+					}
+					if ((flags & NATIVE_ROW_FLAG_HAS_DURATION) !== 0) {
+						coldStore.setToolDuration(pos, durationMs);
+					}
+				} else if (kind === NATIVE_ROW_KIND_CUSTOM || kind === NATIVE_ROW_KIND_CUSTOM_MSG) {
+					coldStore.auxIdx[pos] = poolId;
+				}
+				coldStore.coldCount++;
+			}
+
+			const asstOff = view.asstOff;
+			for (let a = 0; a < asstCount; a++) {
+				const p = asstOff + a * PACKED_ASSISTANT_DATA_BYTES;
+				const rowIdx = dv.getUint32(p, true);
+				const pos = rawRowToPos[rowIdx]!;
+				if (pos < 0) continue;
+				const apiId = dv.getUint16(p + 4, true);
+				const provId = dv.getUint16(p + 6, true);
+				const modelId = dv.getUint16(p + 8, true);
+				const stopId = dv.getUint16(p + 10, true);
+				const uflags = dv.getUint32(p + 12, true);
+
+				if (apiId !== NATIVE_POOL_NONE) coldStore.asstApiIdx[a] = apiId;
+				if (provId !== NATIVE_POOL_NONE) coldStore.asstProvIdx[a] = provId;
+				if (modelId !== NATIVE_POOL_NONE) coldStore.asstModelIdx[a] = modelId;
+				if (stopId !== NATIVE_POOL_NONE) coldStore.asstStopIdx[a] = stopId;
+				coldStore.asstUsageFlags[a] = uflags & 0xff;
+				const uBase = a * 10;
+				for (let k = 0; k < 10; k++) {
+					coldStore.asstUsage[uBase + k] = dv.getFloat64(p + 16 + k * 8, true);
+				}
+				coldStore.asstReasoning[a] = dv.getFloat64(p + 96, true);
+				coldStore.auxIdx[pos] = a;
+			}
+		} finally {
+			if (fallbackFd !== null) {
+				closeSync(fallbackFd);
+			}
+		}
+
+		let persistedFileBytes = view.fileSize;
+		if ((view.fileFlags & 1) !== 0) {
+			appendFileSync(resolvedFilePath, "\n");
+			persistedFileBytes += 1;
+		}
+		return {
+			entries,
+			spans,
+			restorers,
+			coldFastIds,
+			coldStore,
+			idToPos,
+			labelsById,
+			labelTimestampsById,
+			cachedSessionName,
+			leafId,
+			hasOnlyLeadingHeader,
+			fileBytes: persistedFileBytes,
+		};
+	});
+}
+
 function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader): LoadedSessionFile {
 	const resolvedFilePath = normalizePath(filePath);
-	const spans = new Map<string, EntryByteSpan>();
+	if (!existsSync(resolvedFilePath)) {
+		return {
+			entries: [],
+			spans: new CompactSpanStore(),
+			restorers: new Map(),
+			coldFastIds: new Set(),
+			fileBytes: 0,
+		};
+	}
+	if (reader !== undefined) {
+		const nativeLoaded = loadSessionFileNativeColumnar(resolvedFilePath, reader);
+		if (nativeLoaded !== null) {
+			return nativeLoaded;
+		}
+	}
+	const spans = new CompactSpanStore();
 	const restorers = new Map<string, ColdEntryRestorer>();
 	const coldFastIds = new Set<string>();
-	if (!existsSync(resolvedFilePath)) {
-		return { entries: [], spans, restorers, coldFastIds, fileBytes: 0 };
-	}
 
 	const entries: FileEntry[] = [];
 	let fileByteOffset = 0;
@@ -1924,7 +2990,7 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 		spanSawToolDetails = false;
 	};
 
-	const recordParsedEntry = (entry: FileEntry, span: EntryByteSpan): void => {
+	const recordParsedEntry = (entry: FileEntry, offset: number, length: number): void => {
 		if (entries.length === 0) {
 			streamDehydrate =
 				reader !== undefined &&
@@ -1932,11 +2998,12 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 				entry.version === CURRENT_SESSION_VERSION &&
 				fileSize >= STREAM_DEHYDRATE_MIN_FILE_BYTES;
 		} else if (entry.type !== "session" && typeof entry.id === "string") {
-			spans.set(entry.id, span);
+			spans.set(entry.id, offset, length);
 			if (streamDehydrate && reader) {
+				const span: EntryByteSpan = { offset, length };
 				if (dehydrateZeroClosureEntry(entry, span, reader)) {
 					coldFastIds.add(entry.id);
-				} else if (span.length >= COLD_LINE_MIN_BYTES) {
+				} else if (length >= COLD_LINE_MIN_BYTES) {
 					const restorer = dehydrateSessionEntry(entry, span, reader);
 					if (restorer) {
 						restorers.set(entry.id, restorer);
@@ -1947,7 +3014,7 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 		entries.push(entry);
 	};
 
-	const processLineBuffer = (lineBuf: Buffer, span: EntryByteSpan): void => {
+	const processLineBuffer = (lineBuf: Buffer, offset: number, length: number): void => {
 		if (lineBuf.length === 0) return;
 		if (streamDehydrate && reader && entries.length > 0 && lineBuf.length >= COLD_FAST_CUSTOM_MIN_BYTES) {
 			const trimmedEnd = lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
@@ -1960,11 +3027,12 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 				lineBuf,
 				trimmedEnd,
 				false,
-				span,
+				offset,
+				length,
 				reader,
 			);
 			if (fastEntry) {
-				spans.set(fastEntry.id, span);
+				spans.set(fastEntry.id, offset, length);
 				coldFastIds.add(fastEntry.id);
 				entries.push(fastEntry);
 				return;
@@ -1972,10 +3040,10 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 		}
 		const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
 		if (!entry) return;
-		recordParsedEntry(entry, span);
+		recordParsedEntry(entry, offset, length);
 	};
 
-	const processSpanningLine = (fd: number, span: EntryByteSpan): void => {
+	const processSpanningLine = (fd: number, offset: number, length: number): void => {
 		const len = spanningLineLen;
 		const headLen = spanHeadLen;
 		const tailLen = spanTailLen;
@@ -1996,11 +3064,12 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 				isCompleteInHead ? spanHead : null,
 				isCompleteInHead ? trimmedTotal : 0,
 				sawDetails,
-				span,
+				offset,
+				length,
 				reader,
 			);
 			if (fastEntry) {
-				spans.set(fastEntry.id, span);
+				spans.set(fastEntry.id, offset, length);
 				coldFastIds.add(fastEntry.id);
 				entries.push(fastEntry);
 				return;
@@ -2008,15 +3077,15 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 		}
 
 		// Rare fallback for spanning lines that need full JSON.parse (e.g. compaction or custom_message with details).
-		const fullBuf = Buffer.allocUnsafe(span.length);
+		const fullBuf = Buffer.allocUnsafe(length);
 		let totalRead = 0;
-		while (totalRead < span.length) {
-			const br = readSync(fd, fullBuf, totalRead, span.length - totalRead, span.offset + totalRead);
+		while (totalRead < length) {
+			const br = readSync(fd, fullBuf, totalRead, length - totalRead, offset + totalRead);
 			if (br === 0) break;
 			totalRead += br;
 		}
-		if (totalRead === span.length) {
-			processLineBuffer(fullBuf, span);
+		if (totalRead === length) {
+			processLineBuffer(fullBuf, offset, length);
 		}
 	};
 
@@ -2047,26 +3116,27 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 
 				if (spanningLineLen > 0) {
 					appendSpanFragment(chunk.subarray(pos, nl));
-					const span: EntryByteSpan = { offset: lineStartOffset, length: spanningLineLen };
+					const lineOff = lineStartOffset;
+					const lineLen = spanningLineLen;
 					lineStartOffset = fileByteOffset + nl + 1;
 					pos = nl + 1;
-					processSpanningLine(fd, span);
+					processSpanningLine(fd, lineOff, lineLen);
 				} else if (lineChunksBytes > 0) {
 					const lineLength = lineChunksBytes + (nl - pos);
 					const combined = Buffer.concat([...lineChunks, chunk.subarray(pos, nl)], lineLength);
 					lineChunks = [];
 					lineChunksBytes = 0;
-					const span: EntryByteSpan = { offset: lineStartOffset, length: lineLength };
+					const lineOff = lineStartOffset;
 					lineStartOffset = fileByteOffset + nl + 1;
 					pos = nl + 1;
-					processLineBuffer(combined, span);
+					processLineBuffer(combined, lineOff, lineLength);
 				} else {
 					const lineLength = nl - pos;
-					const span: EntryByteSpan = { offset: lineStartOffset, length: lineLength };
+					const lineOff = lineStartOffset;
 					lineStartOffset = fileByteOffset + nl + 1;
 					const lineBuf = chunk.subarray(pos, nl);
 					pos = nl + 1;
-					processLineBuffer(lineBuf, span);
+					processLineBuffer(lineBuf, lineOff, lineLength);
 				}
 			}
 			fileByteOffset += bytesRead;
@@ -2074,11 +3144,11 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 
 		if (spanningLineLen > 0) {
 			hasTrailingBytes = true;
-			processSpanningLine(fd, { offset: lineStartOffset, length: spanningLineLen });
+			processSpanningLine(fd, lineStartOffset, spanningLineLen);
 		} else if (lineChunksBytes > 0) {
 			hasTrailingBytes = true;
 			const finalBuf = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, lineChunksBytes);
-			processLineBuffer(finalBuf, { offset: lineStartOffset, length: lineChunksBytes });
+			processLineBuffer(finalBuf, lineStartOffset, lineChunksBytes);
 		}
 	} finally {
 		closeSync(fd);
@@ -2092,7 +3162,7 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
 		return {
 			entries: [],
-			spans: new Map(),
+			spans: new CompactSpanStore(),
 			restorers: new Map(),
 			coldFastIds: new Set(),
 			fileBytes: fileByteOffset,
@@ -2109,7 +3179,7 @@ function loadEntriesFromFileWithSpans(filePath: string, reader?: ColdEntryReader
 
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
-	return loadEntriesFromFileWithSpans(filePath).entries;
+	return loadEntriesFromFileWithSpans(filePath).entries as FileEntry[];
 }
 
 /**
@@ -2239,41 +3309,300 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
-const SKIP_INFO_PREFIXES: readonly Buffer[] = [
-	Buffer.from('{"type":"custom",'),
-	Buffer.from('{"type":"custom_message",'),
-	Buffer.from('{"type":"compaction",'),
-	Buffer.from('{"type":"branch_summary",'),
-	Buffer.from('{"type":"label",'),
-	Buffer.from('{"type":"model_change",'),
-	Buffer.from('{"type":"thinking_level_change",'),
-	Buffer.from('{"type":"context_edit",'),
-	Buffer.from('{"type":"usage",'),
-	Buffer.from('{"type":"session",'),
-];
-const SESSION_INFO_READ_HWM = 512 * 1024;
+const PREFIX_CUSTOM_INFO = Buffer.from('{"type":"custom",');
+const PREFIX_CUSTOM_MSG_INFO = Buffer.from('{"type":"custom_message",');
+const PREFIX_COMPACTION_INFO = Buffer.from('{"type":"compaction",');
+const PREFIX_BRANCH_SUMMARY_INFO = Buffer.from('{"type":"branch_summary",');
+const PREFIX_LABEL_INFO = Buffer.from('{"type":"label",');
+const PREFIX_MODEL_CHANGE_INFO = Buffer.from('{"type":"model_change",');
+const PREFIX_THINKING_CHANGE_INFO = Buffer.from('{"type":"thinking_level_change",');
+const PREFIX_CONTEXT_EDIT_INFO = Buffer.from('{"type":"context_edit",');
+const PREFIX_USAGE_INFO = Buffer.from('{"type":"usage",');
+const PREFIX_SESSION_INFO_HDR = Buffer.from('{"type":"session",');
+const NEEDLE_MSG_SYSTEM_ROLE = Buffer.from(',"message":{"role":"system",');
+const SESSION_INFO_READ_BUF_BYTES = 256 * 1024;
 
-function isSkippableInfoLineHead(buf: Buffer, end: number): boolean {
-	if (end < 16 || buf[0] !== 0x7b) return false;
-	for (let i = 0; i < SKIP_INFO_PREFIXES.length; i++) {
-		if (bufferStartsWith(buf, end, SKIP_INFO_PREFIXES[i]!)) return true;
+function isSkippableInfoLineHead(buf: Buffer, start: number, end: number): boolean {
+	if (end - start < 16 || buf[start] !== 0x7b) return false;
+	switch (buf[start + 9]) {
+		case 0x6d: // 'm': message (not skippable) vs model_change (skippable)
+			return bufferMatchesAt(buf, start, end, PREFIX_MODEL_CHANGE_INFO);
+		case 0x73: // 's': session (skippable) vs session_info (not skippable)
+			return bufferMatchesAt(buf, start, end, PREFIX_SESSION_INFO_HDR);
+		case 0x63: // 'c': custom, custom_message, compaction, context_edit
+			return (
+				bufferMatchesAt(buf, start, end, PREFIX_CUSTOM_INFO) ||
+				bufferMatchesAt(buf, start, end, PREFIX_CUSTOM_MSG_INFO) ||
+				bufferMatchesAt(buf, start, end, PREFIX_COMPACTION_INFO) ||
+				bufferMatchesAt(buf, start, end, PREFIX_CONTEXT_EDIT_INFO)
+			);
+		case 0x62: // 'b': branch_summary
+			return bufferMatchesAt(buf, start, end, PREFIX_BRANCH_SUMMARY_INFO);
+		case 0x6c: // 'l': label
+			return bufferMatchesAt(buf, start, end, PREFIX_LABEL_INFO);
+		case 0x74: // 't': thinking_level_change
+			return bufferMatchesAt(buf, start, end, PREFIX_THINKING_CHANGE_INFO);
+		case 0x75: // 'u': usage
+			return bufferMatchesAt(buf, start, end, PREFIX_USAGE_INFO);
+		default:
+			return false;
 	}
-	return false;
 }
 
-function isToolResultLineHead(buf: Buffer, end: number): boolean {
-	if (end < 64 || !bufferStartsWith(buf, end, PREFIX_MSG)) return false;
-	return buf.subarray(PREFIX_MSG.length, Math.min(end, 256)).indexOf(NEEDLE_MSG_TOOL_ROLE) !== -1;
+const NEEDLE_MSG_ROLE_PREFIX = Buffer.from(',"message":{"role":"');
+const NEEDLE_ASST_ROLE_TAIL = Buffer.from('assistant","content":[');
+const NEEDLE_TOOL_ROLE_TAIL = Buffer.from('toolResult","toolCallId":"');
+const NEEDLE_SYS_ROLE_TAIL = Buffer.from('system",');
+
+function isToolResultLineHead(buf: Buffer, start: number, end: number): boolean {
+	if (end - start < 64 || !bufferMatchesAt(buf, start, end, PREFIX_MSG)) return false;
+	return buf.subarray(start + PREFIX_MSG.length, Math.min(end, start + 256)).indexOf(NEEDLE_MSG_TOOL_ROLE) !== -1;
 }
 
-function endsWithDoubleBrace(buf: Buffer, end: number): boolean {
-	const trimmed = end > 0 && buf[end - 1] === 0x0d ? end - 1 : end;
-	return trimmed >= 2 && buf[trimmed - 1] === 0x7d && buf[trimmed - 2] === 0x7d;
+function isSystemMessageLineHead(buf: Buffer, start: number, end: number): boolean {
+	if (end - start < 64 || !bufferMatchesAt(buf, start, end, PREFIX_MSG)) return false;
+	return buf.subarray(start + PREFIX_MSG.length, Math.min(end, start + 256)).indexOf(NEEDLE_MSG_SYSTEM_ROLE) !== -1;
 }
 
-function isToolResultLineComplete(lineBuf: Buffer, len: number): boolean {
-	if (!endsWithDoubleBrace(lineBuf, len)) return false;
-	return lineBuf.subarray(0, len).lastIndexOf(NEEDLE_IS_ERROR) !== -1;
+function endsWithDoubleBrace(buf: Buffer, start: number, end: number): boolean {
+	const trimmed = end > start && buf[end - 1] === 0x0d ? end - 1 : end;
+	return trimmed - start >= 2 && buf[trimmed - 1] === 0x7d && buf[trimmed - 2] === 0x7d;
+}
+
+function isToolResultLineComplete(buf: Buffer, start: number, end: number): boolean {
+	const trimmed = end > start && buf[end - 1] === 0x0d ? end - 1 : end;
+	if (trimmed - start < 2 || buf[trimmed - 1] !== 0x7d || buf[trimmed - 2] !== 0x7d) return false;
+	const tailEnd = trimmed - 2;
+	const fastStart = Math.max(start, tailEnd - 160);
+	if (buf.subarray(fastStart, tailEnd).lastIndexOf(NEEDLE_IS_ERROR) !== -1) return true;
+	if (fastStart <= start) return false;
+	return buf.subarray(start, fastStart + NEEDLE_IS_ERROR.length).lastIndexOf(NEEDLE_IS_ERROR) !== -1;
+}
+
+/**
+ * Extract only `{ type: "text", text }` strings from raw assistant `"content":[...]` bytes
+ * without JSON.parsing thinking/signature/toolCall blocks. Returns `null` on any unexpected
+ * shape so the caller falls back to full `JSON.parse`.
+ */
+function extractAssistantContentTextFast(buf: Buffer, start: number, end: number): string | null {
+	if (start >= end) return "";
+	const slice = buf.subarray(start, end);
+	if (slice.indexOf(NEEDLE_JSON_TEXT) === -1 && slice.indexOf(NEEDLE_JSON_ESC_U) === -1) {
+		return "";
+	}
+
+	let firstText: string | null = null;
+	let texts: string[] | null = null;
+	let i = start;
+	while (i < end) {
+		i = skipJsonWs(buf, i, end);
+		if (i >= end) break;
+		if (buf[i] !== 0x7b) return null;
+		i++;
+		let isTypeText = false;
+		let textValStart = -1;
+		let textValEnd = -1;
+		while (i < end) {
+			i = skipJsonWs(buf, i, end);
+			if (i >= end) return null;
+			if (buf[i] === 0x7d) {
+				i++;
+				break;
+			}
+			if (buf[i] !== 0x22) return null;
+			const keyEnd = skipJsonString(buf, i, end);
+			if (keyEnd === -1) return null;
+			const keyLen = keyEnd - i - 1;
+			if (keyLen >= 9 && keyLen <= 24) {
+				if (buf.subarray(i + 1, keyEnd).indexOf(0x5c) !== -1) return null;
+			}
+			const isTypeKey =
+				keyLen === 4 && buf[i + 1] === 0x74 && buf[i + 2] === 0x79 && buf[i + 3] === 0x70 && buf[i + 4] === 0x65;
+			const isTextKey =
+				keyLen === 4 && buf[i + 1] === 0x74 && buf[i + 2] === 0x65 && buf[i + 3] === 0x78 && buf[i + 4] === 0x74;
+			i = skipJsonWs(buf, keyEnd + 1, end);
+			if (i >= end || buf[i] !== 0x3a) return null;
+			i = skipJsonWs(buf, i + 1, end);
+			if (i >= end) return null;
+			const vb = buf[i];
+			if (vb === 0x22) {
+				const valEnd = skipJsonString(buf, i, end);
+				if (valEnd === -1) return null;
+				if (isTypeKey) {
+					const valLen = valEnd - i - 1;
+					if (valLen >= 9 && valLen <= 24) {
+						if (buf.subarray(i + 1, valEnd).indexOf(0x5c) !== -1) return null;
+					}
+					isTypeText =
+						valLen === 4 &&
+						buf[i + 1] === 0x74 &&
+						buf[i + 2] === 0x65 &&
+						buf[i + 3] === 0x78 &&
+						buf[i + 4] === 0x74;
+				} else if (isTextKey) {
+					textValStart = i;
+					textValEnd = valEnd;
+				}
+				i = valEnd + 1;
+			} else if (vb === 0x7b || vb === 0x5b) {
+				if (isTypeKey) isTypeText = false;
+				if (isTextKey) {
+					textValStart = -1;
+					textValEnd = -1;
+				}
+				i = skipJsonContainer(buf, i, end);
+				if (i === -1) return null;
+			} else {
+				if (isTypeKey) isTypeText = false;
+				if (isTextKey) {
+					textValStart = -1;
+					textValEnd = -1;
+				}
+				while (
+					i < end &&
+					buf[i] !== 0x2c &&
+					buf[i] !== 0x7d &&
+					buf[i] !== 0x20 &&
+					buf[i] !== 0x09 &&
+					buf[i] !== 0x0a &&
+					buf[i] !== 0x0d
+				) {
+					i++;
+				}
+			}
+			i = skipJsonWs(buf, i, end);
+			if (i < end && buf[i] === 0x2c) {
+				i++;
+			} else if (i >= end || buf[i] !== 0x7d) {
+				return null;
+			}
+		}
+		if (isTypeText) {
+			if (textValStart === -1) return null;
+			let decoded: string;
+			if (buf.subarray(textValStart + 1, textValEnd).indexOf(0x5c) === -1) {
+				decoded = buf.toString("utf8", textValStart + 1, textValEnd);
+			} else {
+				try {
+					const parsed = JSON.parse(buf.toString("utf8", textValStart, textValEnd + 1));
+					if (typeof parsed !== "string") return null;
+					decoded = parsed;
+				} catch {
+					return null;
+				}
+			}
+			if (firstText === null) {
+				firstText = decoded;
+			} else {
+				if (texts === null) texts = [firstText];
+				texts.push(decoded);
+			}
+		}
+		i = skipJsonWs(buf, i, end);
+		if (i < end) {
+			if (buf[i] === 0x2c) {
+				i++;
+			} else {
+				return null;
+			}
+		}
+	}
+	if (texts !== null) return texts.join(" ");
+	return firstText ?? "";
+}
+
+/**
+ * Scan top-level key-value pairs of an assistant message tail starting at `"api":"...` up to
+ * the message's closing `}` (`tailEnd`, exclusive of `}}`). Validates the tail structure cleanly
+ * and extracts the top-level numeric `timestamp` regardless of trailing fields such as
+ * `responseId`, `responseModel`, `rawStopReason`, `durationMs`, `thinkingLevel`, or `errorMessage`.
+ */
+function extractAssistantTailTimestamp(buf: Buffer, start: number, tailEnd: number): number | null {
+	let i = start;
+	let timestamp: number | null = null;
+	while (i < tailEnd) {
+		i = skipJsonWs(buf, i, tailEnd);
+		if (i >= tailEnd) break;
+		if (buf[i] !== 0x22) return null;
+		const keyEnd = skipJsonString(buf, i, tailEnd);
+		if (keyEnd === -1) return null;
+		const keyLen = keyEnd - i - 1;
+		const isTsKey =
+			keyLen === 9 &&
+			buf[i + 1] === 0x74 &&
+			buf[i + 2] === 0x69 &&
+			buf[i + 3] === 0x6d &&
+			buf[i + 4] === 0x65 &&
+			buf[i + 5] === 0x73 &&
+			buf[i + 6] === 0x74 &&
+			buf[i + 7] === 0x61 &&
+			buf[i + 8] === 0x6d &&
+			buf[i + 9] === 0x70;
+		i = skipJsonWs(buf, keyEnd + 1, tailEnd);
+		if (i >= tailEnd || buf[i] !== 0x3a) return null;
+		i = skipJsonWs(buf, i + 1, tailEnd);
+		if (i >= tailEnd) return null;
+		const vb = buf[i];
+		if (vb === 0x22) {
+			const valEnd = skipJsonString(buf, i, tailEnd);
+			if (valEnd === -1) return null;
+			if (isTsKey) timestamp = null;
+			i = valEnd + 1;
+		} else if (vb === 0x7b || vb === 0x5b) {
+			if (isTsKey) timestamp = null;
+			i = skipJsonContainer(buf, i, tailEnd);
+			if (i === -1) return null;
+		} else if (isTsKey) {
+			const parsed = parseNonNegIntAt(buf, i, tailEnd);
+			if (!parsed) return null;
+			timestamp = parsed.value;
+			i = parsed.nextOffset;
+		} else {
+			while (
+				i < tailEnd &&
+				buf[i] !== 0x2c &&
+				buf[i] !== 0x7d &&
+				buf[i] !== 0x20 &&
+				buf[i] !== 0x09 &&
+				buf[i] !== 0x0a &&
+				buf[i] !== 0x0d
+			) {
+				i++;
+			}
+		}
+		i = skipJsonWs(buf, i, tailEnd);
+		if (i < tailEnd) {
+			if (buf[i] === 0x2c) {
+				i++;
+			} else {
+				return null;
+			}
+		}
+	}
+	return timestamp;
+}
+
+function tryExtractAssistantInfoAt(
+	buf: Buffer,
+	contentStart: number,
+	trimmed: number,
+): { timestamp: number; text: string } | null {
+	const apiTailLimit = trimmed - 1;
+	const apiFastStart = Math.max(contentStart, apiTailLimit - 1536);
+	let relApi = buf.subarray(apiFastStart, apiTailLimit).lastIndexOf(NEEDLE_ASST_API);
+	let apiIdx = relApi !== -1 ? apiFastStart + relApi : -1;
+	if (apiIdx === -1 && apiFastStart > contentStart) {
+		relApi = buf.subarray(contentStart, apiFastStart + NEEDLE_ASST_API.length).lastIndexOf(NEEDLE_ASST_API);
+		apiIdx = relApi !== -1 ? contentStart + relApi : -1;
+	}
+	if (apiIdx < contentStart) return null;
+
+	const timestamp = extractAssistantTailTimestamp(buf, apiIdx + 2, trimmed - 2);
+	if (timestamp === null) return null;
+
+	const text = extractAssistantContentTextFast(buf, contentStart, apiIdx);
+	if (text === null) return null;
+	return { timestamp, text };
 }
 
 async function buildSessionInfo(
@@ -2325,68 +3654,124 @@ async function buildSessionInfo(
 			return true;
 		};
 
-		const processLineBuf = (lineBuf: Buffer): boolean => {
-			const len = lineBuf.length;
-			if (len === 0) return true;
+		const processLineSlice = (buf: Buffer, start: number, end: number): boolean => {
+			if (end <= start) return true;
 			if (header !== null) {
-				if (isSkippableInfoLineHead(lineBuf, len)) {
+				if (isSkippableInfoLineHead(buf, start, end)) {
 					return true;
 				}
-				if (isToolResultLineHead(lineBuf, len) && isToolResultLineComplete(lineBuf, len)) {
-					messageCount++;
-					return true;
+				const trimmed = end > start && buf[end - 1] === 0x0d ? end - 1 : end;
+				if (
+					trimmed - start >= 64 &&
+					buf[trimmed - 1] === 0x7d &&
+					buf[trimmed - 2] === 0x7d &&
+					bufferMatchesAt(buf, start, trimmed, PREFIX_MSG)
+				) {
+					const roleSearchStart = start + PREFIX_MSG.length;
+					const roleSearchEnd = Math.min(trimmed, start + 320);
+					const relRole = buf.subarray(roleSearchStart, roleSearchEnd).indexOf(NEEDLE_MSG_ROLE_PREFIX);
+					if (relRole !== -1) {
+						const roleValPos = roleSearchStart + relRole + NEEDLE_MSG_ROLE_PREFIX.length;
+						const roleChar = roleValPos < trimmed ? buf[roleValPos] : 0;
+						if (roleChar === 0x74) {
+							// "toolResult"
+							if (
+								bufferMatchesAt(buf, roleValPos, trimmed, NEEDLE_TOOL_ROLE_TAIL) &&
+								isToolResultLineComplete(buf, start, trimmed)
+							) {
+								messageCount++;
+								return true;
+							}
+						} else if (roleChar === 0x61) {
+							// "assistant"
+							if (bufferMatchesAt(buf, roleValPos, trimmed, NEEDLE_ASST_ROLE_TAIL)) {
+								const asst = tryExtractAssistantInfoAt(buf, roleValPos + NEEDLE_ASST_ROLE_TAIL.length, trimmed);
+								if (asst !== null) {
+									messageCount++;
+									lastActivityTime = Math.max(lastActivityTime ?? 0, asst.timestamp);
+									if (asst.text) {
+										allMessages.push(asst.text);
+									}
+									return true;
+								}
+							}
+						} else if (roleChar === 0x73) {
+							// "system"
+							if (bufferMatchesAt(buf, roleValPos, trimmed, NEEDLE_SYS_ROLE_TAIL)) {
+								messageCount++;
+								return true;
+							}
+						}
+					}
 				}
 			}
-			const entry = parseSessionEntryLine(lineBuf.toString("utf8"));
+			const entry = parseSessionEntryLine(buf.toString("utf8", start, end));
 			if (!entry) return true;
 			return processParsedEntry(entry);
 		};
 
-		// Read via a worker-reused 512 KiB buffer instead of createReadStream so scanning hundreds
-		// of MB does not allocate thousands of non-pooled ArrayBuffers (and closes deterministically
-		// on early exit/abort, #11956).
 		const fh = await open(filePath, "r");
-		const readBuf = sharedReadBuf ?? Buffer.allocUnsafe(SESSION_INFO_READ_HWM);
-		let stats = fileStats;
 		let invalidFirstEntry = false;
 		try {
-			stats ??= await fh.stat();
+			const readBuf = sharedReadBuf ?? Buffer.allocUnsafe(SESSION_INFO_READ_BUF_BYTES);
 			// Streaming line state: fast-skip or tail-check giant spanning non-conversation lines without buffering MBs.
-			let spanMode: "none" | "buffer" | "skip" | "toolResult" = "none";
+			let spanMode: "none" | "buffer" | "skip" | "toolResult" | "system" = "none";
 			let lineChunks: Buffer[] = [];
 			let lineChunksBytes = 0;
-			const toolTail = Buffer.allocUnsafe(32);
-			const toolOverlap = Buffer.allocUnsafe(NEEDLE_IS_ERROR.length * 2);
+			let toolTail: Buffer | null = null;
+			let toolOverlap: Buffer | null = null;
 			let toolTailLen = 0;
 			let toolSawIsError = false;
 
-			const appendToolFrag = (frag: Buffer): void => {
-				const flen = frag.length;
-				if (flen === 0) return;
+			const appendToolFrag = (buf: Buffer, start: number, end: number): void => {
+				const flen = end - start;
+				if (flen <= 0) return;
+				if (!toolTail) {
+					toolTail = Buffer.allocUnsafe(32);
+					toolOverlap = Buffer.allocUnsafe(NEEDLE_IS_ERROR.length * 2);
+				}
 				if (!toolSawIsError) {
-					if (frag.indexOf(NEEDLE_IS_ERROR) !== -1) {
+					if (buf.subarray(start, end).indexOf(NEEDLE_IS_ERROR) !== -1) {
 						toolSawIsError = true;
 					} else if (toolTailLen > 0) {
 						const tailCarry = Math.min(toolTailLen, NEEDLE_IS_ERROR.length - 1);
 						const headCarry = Math.min(flen, NEEDLE_IS_ERROR.length - 1);
-						toolTail.copy(toolOverlap, 0, toolTailLen - tailCarry, toolTailLen);
-						frag.copy(toolOverlap, tailCarry, 0, headCarry);
-						if (toolOverlap.subarray(0, tailCarry + headCarry).indexOf(NEEDLE_IS_ERROR) !== -1) {
+						toolTail.copy(toolOverlap!, 0, toolTailLen - tailCarry, toolTailLen);
+						buf.copy(toolOverlap!, tailCarry, start, start + headCarry);
+						if (toolOverlap!.subarray(0, tailCarry + headCarry).indexOf(NEEDLE_IS_ERROR) !== -1) {
 							toolSawIsError = true;
 						}
 					}
 				}
 				if (flen >= 32) {
-					frag.copy(toolTail, 0, flen - 32, flen);
+					buf.copy(toolTail, 0, end - 32, end);
 					toolTailLen = 32;
 				} else if (toolTailLen + flen <= 32) {
-					frag.copy(toolTail, toolTailLen, 0, flen);
+					buf.copy(toolTail, toolTailLen, start, end);
 					toolTailLen += flen;
 				} else {
 					const keep = 32 - flen;
 					toolTail.copy(toolTail, 0, toolTailLen - keep, toolTailLen);
-					frag.copy(toolTail, keep, 0, flen);
+					buf.copy(toolTail, keep, start, end);
 					toolTailLen = 32;
+				}
+			};
+
+			const appendTailOnlyFrag = (buf: Buffer, start: number, end: number): void => {
+				const flen = end - start;
+				if (flen <= 0) return;
+				if (!toolTail) toolTail = Buffer.allocUnsafe(32);
+				if (flen >= 4) {
+					buf.copy(toolTail, 0, end - 4, end);
+					toolTailLen = 4;
+				} else if (toolTailLen + flen <= 4) {
+					buf.copy(toolTail, toolTailLen, start, end);
+					toolTailLen += flen;
+				} else {
+					const keep = 4 - flen;
+					toolTail.copy(toolTail, 0, toolTailLen - keep, toolTailLen);
+					buf.copy(toolTail, keep, start, end);
+					toolTailLen = 4;
 				}
 			};
 
@@ -2394,50 +3779,70 @@ async function buildSessionInfo(
 				signal?.throwIfAborted();
 				const { bytesRead } = await fh.read(readBuf, 0, readBuf.length, null);
 				if (bytesRead === 0) break;
-				const chunk = bytesRead === readBuf.length ? readBuf : readBuf.subarray(0, bytesRead);
+				signal?.throwIfAborted();
+
+				const chunkView = bytesRead === readBuf.length ? readBuf : readBuf.subarray(0, bytesRead);
 				let pos = 0;
-				const len = bytesRead;
-				while (pos < len) {
-					const nl = chunk.indexOf(0x0a, pos);
+				while (pos < bytesRead) {
+					const nl = chunkView.indexOf(0x0a, pos);
 					if (nl === -1) {
-						const frag = chunk.subarray(pos, len);
+						const fragLen = bytesRead - pos;
 						if (spanMode === "skip") {
 							break;
 						}
 						if (spanMode === "toolResult") {
-							appendToolFrag(frag);
+							appendToolFrag(readBuf, pos, bytesRead);
 							break;
 						}
-						if (spanMode === "none" && header !== null && frag.length >= 256) {
-							if (isSkippableInfoLineHead(frag, frag.length)) {
+						if (spanMode === "system") {
+							appendTailOnlyFrag(readBuf, pos, bytesRead);
+							break;
+						}
+						if (spanMode === "none" && header !== null && fragLen >= 256) {
+							if (isSkippableInfoLineHead(readBuf, pos, bytesRead)) {
 								spanMode = "skip";
 								break;
 							}
-							if (isToolResultLineHead(frag, frag.length)) {
+							if (isToolResultLineHead(readBuf, pos, bytesRead)) {
 								spanMode = "toolResult";
 								toolTailLen = 0;
 								toolSawIsError = false;
-								appendToolFrag(frag);
+								appendToolFrag(readBuf, pos, bytesRead);
+								break;
+							}
+							if (isSystemMessageLineHead(readBuf, pos, bytesRead)) {
+								spanMode = "system";
+								toolTailLen = 0;
+								appendTailOnlyFrag(readBuf, pos, bytesRead);
 								break;
 							}
 						}
 						spanMode = "buffer";
-						lineChunks.push(Buffer.from(frag));
-						lineChunksBytes += frag.length;
-						// Once buffered head reaches 256 bytes, drop buffer if skippable or toolResult.
+						// Must copy out of the reused readBuf before the next fh.read() overwrites it.
+						const copy = Buffer.allocUnsafe(fragLen);
+						readBuf.copy(copy, 0, pos, bytesRead);
+						lineChunks.push(copy);
+						lineChunksBytes += fragLen;
+						// Once buffered head reaches 256 bytes, drop buffer if skippable, toolResult, or system.
 						if (header !== null && lineChunksBytes >= 256 && lineChunks.length > 1) {
 							const headProbe = Buffer.concat(lineChunks, lineChunksBytes);
-							if (isSkippableInfoLineHead(headProbe, headProbe.length)) {
+							if (isSkippableInfoLineHead(headProbe, 0, headProbe.length)) {
 								lineChunks = [];
 								lineChunksBytes = 0;
 								spanMode = "skip";
-							} else if (isToolResultLineHead(headProbe, headProbe.length)) {
+							} else if (isToolResultLineHead(headProbe, 0, headProbe.length)) {
 								toolTailLen = 0;
 								toolSawIsError = false;
-								appendToolFrag(headProbe);
+								appendToolFrag(headProbe, 0, headProbe.length);
 								lineChunks = [];
 								lineChunksBytes = 0;
 								spanMode = "toolResult";
+							} else if (isSystemMessageLineHead(headProbe, 0, headProbe.length)) {
+								toolTailLen = 0;
+								appendTailOnlyFrag(headProbe, 0, headProbe.length);
+								lineChunks = [];
+								lineChunksBytes = 0;
+								spanMode = "system";
 							}
 						}
 						break;
@@ -2449,8 +3854,8 @@ async function buildSessionInfo(
 						continue;
 					}
 					if (spanMode === "toolResult") {
-						appendToolFrag(chunk.subarray(pos, nl));
-						if (toolSawIsError && endsWithDoubleBrace(toolTail, toolTailLen)) {
+						appendToolFrag(readBuf, pos, nl);
+						if (toolSawIsError && toolTail && endsWithDoubleBrace(toolTail, 0, toolTailLen)) {
 							messageCount++;
 						}
 						spanMode = "none";
@@ -2459,22 +3864,39 @@ async function buildSessionInfo(
 						pos = nl + 1;
 						continue;
 					}
+					if (spanMode === "system") {
+						appendTailOnlyFrag(readBuf, pos, nl);
+						if (toolTail && endsWithDoubleBrace(toolTail, 0, toolTailLen)) {
+							messageCount++;
+						}
+						spanMode = "none";
+						toolTailLen = 0;
+						pos = nl + 1;
+						continue;
+					}
 					if (spanMode === "buffer") {
-						const frag = chunk.subarray(pos, nl);
-						const combined = Buffer.concat([...lineChunks, frag], lineChunksBytes + frag.length);
+						const fragLen = nl - pos;
+						const combined = Buffer.allocUnsafe(lineChunksBytes + fragLen);
+						let off = 0;
+						for (let c = 0; c < lineChunks.length; c++) {
+							const ch = lineChunks[c]!;
+							ch.copy(combined, off);
+							off += ch.length;
+						}
+						if (fragLen > 0) readBuf.copy(combined, off, pos, nl);
 						lineChunks = [];
 						lineChunksBytes = 0;
 						spanMode = "none";
 						pos = nl + 1;
-						if (!processLineBuf(combined)) {
+						if (!processLineSlice(combined, 0, combined.length)) {
 							invalidFirstEntry = true;
 							break;
 						}
 						continue;
 					}
-					const lineBuf = chunk.subarray(pos, nl);
+					const lineStart = pos;
 					pos = nl + 1;
-					if (!processLineBuf(lineBuf)) {
+					if (!processLineSlice(readBuf, lineStart, nl)) {
 						invalidFirstEntry = true;
 						break;
 					}
@@ -2484,12 +3906,16 @@ async function buildSessionInfo(
 
 			if (!invalidFirstEntry) {
 				if (spanMode === "toolResult") {
-					if (toolSawIsError && endsWithDoubleBrace(toolTail, toolTailLen)) {
+					if (toolSawIsError && toolTail && endsWithDoubleBrace(toolTail, 0, toolTailLen)) {
+						messageCount++;
+					}
+				} else if (spanMode === "system") {
+					if (toolTail && endsWithDoubleBrace(toolTail, 0, toolTailLen)) {
 						messageCount++;
 					}
 				} else if (spanMode === "buffer" && lineChunksBytes > 0) {
 					const finalBuf = lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks, lineChunksBytes);
-					if (!processLineBuf(finalBuf)) {
+					if (!processLineSlice(finalBuf, 0, finalBuf.length)) {
 						invalidFirstEntry = true;
 					}
 				}
@@ -2508,12 +3934,15 @@ async function buildSessionInfo(
 		const parentSessionPath = resolvedHeader.parentSession;
 		const headerTime =
 			typeof resolvedHeader.timestamp === "string" ? new Date(resolvedHeader.timestamp).getTime() : NaN;
-		const modified =
-			typeof lastActivityTime === "number" && lastActivityTime > 0
-				? new Date(lastActivityTime)
-				: !Number.isNaN(headerTime)
-					? new Date(headerTime)
-					: stats.mtime;
+		let modified: Date;
+		if (typeof lastActivityTime === "number" && lastActivityTime > 0) {
+			modified = new Date(lastActivityTime);
+		} else if (!Number.isNaN(headerTime)) {
+			modified = new Date(headerTime);
+		} else {
+			const stats = fileStats ?? (await stat(filePath));
+			modified = stats.mtime;
+		}
 
 		return {
 			path: filePath,
@@ -2573,36 +4002,126 @@ function sortSessionInfos(sessions: SessionInfo[]): SessionInfo[] {
 	return sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 }
 
+function finalizeNativeScannedSessionInfo(
+	filePath: string,
+	scanned: NativeScannedSessionInfo,
+	fileStats?: Stats,
+): SessionInfo | null | "fallback" {
+	if (scanned.status === "invalid") return null;
+	if (scanned.status === "fallback") return "fallback";
+
+	const headerEntry = parseSessionEntryLine(scanned.headerLine);
+	if (!headerEntry || headerEntry.type !== "session") {
+		return "fallback";
+	}
+
+	let name: string | undefined;
+	for (let i = 0; i < scanned.sessionInfoLines.length; i++) {
+		const infoEntry = parseSessionEntryLine(scanned.sessionInfoLines[i]!);
+		if (infoEntry && infoEntry.type === "session_info") {
+			name = infoEntry.name?.trim() || undefined;
+		}
+	}
+
+	const cwd = typeof headerEntry.cwd === "string" ? headerEntry.cwd : "";
+	const parentSessionPath = headerEntry.parentSession;
+	const headerTime =
+		typeof headerEntry.timestamp === "string" ? new Date(headerEntry.timestamp).getTime() : Number.NaN;
+	let modified: Date;
+	if (scanned.hasActivity && scanned.lastActivityMs > 0) {
+		modified = new Date(scanned.lastActivityMs);
+	} else if (!Number.isNaN(headerTime)) {
+		modified = new Date(headerTime);
+	} else if (fileStats) {
+		modified = fileStats.mtime;
+	} else {
+		modified = new Date(scanned.mtimeMs);
+	}
+
+	return {
+		path: filePath,
+		id: headerEntry.id,
+		cwd,
+		name,
+		parentSessionPath,
+		created: new Date(headerEntry.timestamp),
+		modified,
+		messageCount: scanned.messageCount,
+		firstMessage: scanned.firstMessage || "(no messages)",
+		allMessagesText: scanned.allMessagesText,
+	};
+}
+
 async function buildSessionInfosWithConcurrency(
 	files: SessionFileCandidate[],
 	onLoaded: (info: SessionInfo | null, index: number) => void,
 	signal?: AbortSignal,
+	_hasProgress = false,
 ): Promise<(SessionInfo | null)[]> {
 	const results = new Array<SessionInfo | null>(files.length);
 	if (files.length === 0) return results;
+
+	// Fast path: multi-threaded native C99 scanner under Bun when compiled library is present.
+	if (files.length >= 4) {
+		signal?.throwIfAborted();
+		const batchSize = 320;
+		let nativeWorked = true;
+		const fallbackIndices: number[] = [];
+		for (let start = 0; start < files.length; start += batchSize) {
+			signal?.throwIfAborted();
+			const end = Math.min(files.length, start + batchSize);
+			const slicePaths = new Array<string>(end - start);
+			for (let j = start; j < end; j++) {
+				slicePaths[j - start] = files[j]!.path;
+			}
+			const scanned = await scanSessionInfosNativeBatch(slicePaths);
+			if (scanned === null) {
+				nativeWorked = false;
+				break;
+			}
+			for (let j = 0; j < scanned.length; j++) {
+				const idx = start + j;
+				const file = files[idx]!;
+				const finalized = finalizeNativeScannedSessionInfo(file.path, scanned[j]!, file.stats);
+				if (finalized === "fallback") {
+					fallbackIndices.push(idx);
+				} else {
+					results[idx] = finalized;
+					onLoaded(finalized, idx);
+				}
+			}
+		}
+
+		if (nativeWorked) {
+			if (fallbackIndices.length > 0) {
+				const sharedReadBuf = Buffer.allocUnsafe(SESSION_INFO_READ_BUF_BYTES);
+				for (let i = 0; i < fallbackIndices.length; i++) {
+					signal?.throwIfAborted();
+					const idx = fallbackIndices[i]!;
+					const file = files[idx]!;
+					const info = await buildSessionInfo(file.path, signal, file.stats, sharedReadBuf);
+					results[idx] = info;
+					onLoaded(info, idx);
+				}
+			}
+			return results;
+		}
+	}
+
 	let nextIndex = 0;
 	const workerCount = Math.min(MAX_CONCURRENT_SESSION_INFO_LOADS, files.length);
 	const worker = async (): Promise<void> => {
-		const readBuf = Buffer.allocUnsafe(SESSION_INFO_READ_HWM);
+		const sharedReadBuf = Buffer.allocUnsafe(SESSION_INFO_READ_BUF_BYTES);
 		while (nextIndex < files.length) {
 			signal?.throwIfAborted();
 			const index = nextIndex++;
 			const file = files[index]!;
-			const info = await buildSessionInfo(file.path, signal, file.stats, readBuf);
+			const info = await buildSessionInfo(file.path, signal, file.stats, sharedReadBuf);
 			onLoaded(info, index);
 			results[index] = info;
 		}
 	};
 	await Promise.all(Array.from({ length: workerCount }, () => worker()));
-	if (files.length >= 8) {
-		const runtime = globalThis as { Bun?: { gc?: (sync?: boolean) => void } };
-		if (runtime.Bun?.gc) {
-			const timer = setTimeout(() => {
-				runtime.Bun?.gc?.(true);
-			}, 0);
-			timer.unref?.();
-		}
-	}
 	return results;
 }
 
@@ -2627,12 +4146,15 @@ async function listSessionsFromDir(
 			files,
 			(info) => {
 				loaded++;
-				if (info) partialSessions.push(info);
-				const publishPartial =
-					loaded === 1 || loaded % CURRENT_SESSION_LIST_PUBLISH_INTERVAL === 0 || loaded === files.length;
-				onProgress?.(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
+				if (onProgress) {
+					if (info) partialSessions.push(info);
+					const publishPartial =
+						loaded === 1 || loaded % CURRENT_SESSION_LIST_PUBLISH_INTERVAL === 0 || loaded === files.length;
+					onProgress(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
+				}
 			},
 			signal,
+			onProgress !== undefined,
 		);
 		return results.filter((info): info is SessionInfo => info !== null);
 	} catch {
@@ -2660,20 +4182,22 @@ export class SessionManager {
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
-	private fileEntries: FileEntry[] = [];
-	private byId: Map<string, SessionEntry> = new Map();
+	private fileEntries: Array<FileEntry | null> = [];
+	private idToPos: Map<string, number> = new Map();
+	private coldStore: ColdRowStore | null = null;
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 	private entriesEpoch = 0;
 	private hasOnlyLeadingHeader = true;
+	private cachedSessionName: string | undefined = undefined;
 	private cachedLeafSettings?: {
 		leafId: string;
 		entriesEpoch: number;
 		thinkingLevel: string;
 		model: { provider: string; modelId: string } | null;
 	};
-	private entryByteSpans: Map<string, EntryByteSpan> = new Map();
+	private entryByteSpans: CompactSpanStore = new CompactSpanStore();
 	private coldEntryRestorers: Map<string, ColdEntryRestorer> = new Map();
 	private coldFastIds: Set<string> = new Set();
 	private persistedFileBytes = 0;
@@ -2717,16 +4241,17 @@ export class SessionManager {
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this.sessionFile = resolvePath(sessionFile);
+		this.coldStore = null;
 		this.entryByteSpans.clear();
 		this.coldEntryRestorers.clear();
 		this.coldFastIds.clear();
 		this.persistedFileBytes = 0;
 		this.coldEntryReader.clear();
 		if (existsSync(this.sessionFile)) {
-			const loaded = preloadedFileEntries
+			const loaded: LoadedSessionFile = preloadedFileEntries
 				? {
 						entries: preloadedFileEntries,
-						spans: new Map<string, EntryByteSpan>(),
+						spans: new CompactSpanStore(),
 						restorers: new Map<string, ColdEntryRestorer>(),
 						coldFastIds: new Set<string>(),
 						fileBytes: statSync(this.sessionFile).size,
@@ -2752,7 +4277,22 @@ export class SessionManager {
 			this.coldEntryRestorers = loaded.restorers;
 			this.coldFastIds = loaded.coldFastIds;
 			this.persistedFileBytes = loaded.fileBytes;
-			this._loadEntries(entries);
+			if (loaded.coldStore && loaded.idToPos) {
+				const header = entries[0] as SessionHeader;
+				this.fileEntries = entries;
+				this.sessionId = header.id;
+				this.entriesEpoch++;
+				this.coldStore = loaded.coldStore;
+				this.idToPos = loaded.idToPos;
+				this.labelsById = loaded.labelsById ?? new Map();
+				this.labelTimestampsById = loaded.labelTimestampsById ?? new Map();
+				this.cachedSessionName = loaded.cachedSessionName;
+				this.leafId = loaded.leafId ?? null;
+				this.hasOnlyLeadingHeader = loaded.hasOnlyLeadingHeader ?? true;
+				this.cachedLeafSettings = undefined;
+			} else {
+				this._loadEntries(entries as FileEntry[]);
+			}
 			this.flushed = true;
 			this._rehydrateActiveBranch();
 			this._dehydrateInactiveEntries();
@@ -2778,13 +4318,15 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this.fileEntries = [header];
-		this.byId.clear();
+		this.idToPos.clear();
+		this.coldStore = null;
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
 		this.flushed = false;
 		this.entriesEpoch++;
 		this.hasOnlyLeadingHeader = true;
+		this.cachedSessionName = undefined;
 		this.cachedLeafSettings = undefined;
 		this.entryByteSpans.clear();
 		this.coldEntryRestorers.clear();
@@ -2801,13 +4343,14 @@ export class SessionManager {
 
 	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
+		this.coldStore = null;
 
 		if (header) {
 			this.fileEntries = entries;
 			this.sessionId = header.id;
 			this.entriesEpoch++;
 
-			if (migrateToCurrentVersion(this.fileEntries)) {
+			if (migrateToCurrentVersion(this.fileEntries as FileEntry[])) {
 				this._rewriteFile();
 			}
 		} else {
@@ -2819,18 +4362,32 @@ export class SessionManager {
 	}
 
 	private _buildIndex(): void {
-		this.byId.clear();
+		this.idToPos.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
-		let leadingHeaderOnly = this.fileEntries.length > 0 && this.fileEntries[0].type === "session";
+		let sessionName: string | undefined;
+		const first = this.fileEntries[0];
+		let leadingHeaderOnly =
+			this.fileEntries.length > 0 && first !== null && first !== undefined && first.type === "session";
+		const cold = this.coldStore;
 		for (let i = 0; i < this.fileEntries.length; i++) {
 			const entry = this.fileEntries[i];
+			if (entry === null) {
+				if (cold) {
+					const id = cold.ids[i];
+					if (id) {
+						this.idToPos.set(id, i);
+						this.leafId = id;
+					}
+				}
+				continue;
+			}
 			if (entry.type === "session") {
 				if (i > 0) leadingHeaderOnly = false;
 				continue;
 			}
-			this.byId.set(entry.id, entry);
+			this.idToPos.set(entry.id, i);
 			this.leafId = entry.id;
 			if (entry.type === "label") {
 				if (entry.label) {
@@ -2840,17 +4397,54 @@ export class SessionManager {
 					this.labelsById.delete(entry.targetId);
 					this.labelTimestampsById.delete(entry.targetId);
 				}
+			} else if (entry.type === "session_info") {
+				sessionName = entry.name?.trim() || undefined;
 			}
 		}
 		this.hasOnlyLeadingHeader = leadingHeaderOnly;
+		this.cachedSessionName = sessionName;
 		this.cachedLeafSettings = undefined;
 	}
 
-	private _rehydrateEntry(entryId: string): void {
+	private _getShellOrEntryAt(pos: number): SessionEntry {
+		const entry = this.fileEntries[pos];
+		if (entry !== null && entry !== undefined && entry.type !== "session") {
+			return entry;
+		}
+		return this.coldStore!.buildShell(pos);
+	}
+
+	private _getParentPos(pos: number): number {
+		const entry = this.fileEntries[pos];
+		if (entry !== null && entry !== undefined) {
+			if (entry.type === "session" || !entry.parentId) return -1;
+			return this.idToPos.get(entry.parentId) ?? -1;
+		}
+		return this.coldStore ? this.coldStore.getParentPos(pos, this.idToPos) : -1;
+	}
+
+	private _materializePos(pos: number): SessionEntry | null {
+		const existing = this.fileEntries[pos];
+		if (existing !== null && existing !== undefined) {
+			if (existing.type === "session") return null;
+			this._rehydrateMaterializedEntry(existing.id, existing);
+			return existing;
+		}
+		const cold = this.coldStore;
+		if (!cold || pos >= cold.kinds.length || cold.kinds[pos] === COLD_KIND_NONE) return null;
+		const fresh = cold.readFresh(pos);
+		if (!fresh) return null;
+		this.fileEntries[pos] = fresh;
+		this.entryByteSpans.set(fresh.id, cold.offsets[pos]!, cold.lengths[pos]!);
+		cold.kinds[pos] = COLD_KIND_NONE;
+		cold.coldCount--;
+		return fresh;
+	}
+
+	private _rehydrateMaterializedEntry(entryId: string, entry: SessionEntry): void {
 		if (this.coldFastIds.has(entryId)) {
-			const entry = this.byId.get(entryId);
 			const span = this.entryByteSpans.get(entryId);
-			if (entry && span) {
+			if (span) {
 				const fresh = this.coldEntryReader.read(entryId, span);
 				if (fresh) {
 					rehydrateColdFastEntry(entry, fresh);
@@ -2867,16 +4461,43 @@ export class SessionManager {
 		this.coldEntryRestorers.delete(entryId);
 	}
 
+	private _rehydrateEntry(entryId: string): SessionEntry | null {
+		const pos = this.idToPos.get(entryId);
+		if (pos === undefined) return null;
+		return this._materializePos(pos);
+	}
+
 	private _rehydrateEntries(entries: readonly SessionEntry[]): void {
-		if (this.coldFastIds.size === 0 && this.coldEntryRestorers.size === 0) return;
+		if (
+			(this.coldStore === null || this.coldStore.coldCount === 0) &&
+			this.coldFastIds.size === 0 &&
+			this.coldEntryRestorers.size === 0
+		) {
+			return;
+		}
 		for (const entry of entries) {
-			if (this.coldFastIds.has(entry.id) || this.coldEntryRestorers.has(entry.id)) {
-				this._rehydrateEntry(entry.id);
+			const pos = this.idToPos.get(entry.id);
+			if (pos === undefined) continue;
+			if (
+				this.fileEntries[pos] === null ||
+				this.coldFastIds.has(entry.id) ||
+				this.coldEntryRestorers.has(entry.id)
+			) {
+				this._materializePos(pos);
 			}
 		}
 	}
 
 	private _rehydrateAllEntries(): void {
+		const cold = this.coldStore;
+		if (cold && cold.coldCount > 0) {
+			for (let i = 0; i < cold.kinds.length; i++) {
+				if (cold.kinds[i] !== COLD_KIND_NONE) {
+					this._materializePos(i);
+				}
+			}
+		}
+		this.coldStore = null;
 		if (this.coldFastIds.size > 0) {
 			for (const entryId of Array.from(this.coldFastIds)) {
 				this._rehydrateEntry(entryId);
@@ -2890,20 +4511,28 @@ export class SessionManager {
 	}
 
 	private _rehydrateActiveBranch(): void {
-		if ((this.coldFastIds.size === 0 && this.coldEntryRestorers.size === 0) || this.leafId === null) return;
+		if (
+			((this.coldStore === null || this.coldStore.coldCount === 0) &&
+				this.coldFastIds.size === 0 &&
+				this.coldEntryRestorers.size === 0) ||
+			this.leafId === null
+		) {
+			return;
+		}
 		this._rehydrateEntries(this.buildContextEntries());
 	}
 
 	private _dehydrateInactiveEntries(): void {
 		if (!this.persist || !this.flushed || !this.sessionFile || this.leafId === null) return;
 		const activeEntries = this.buildContextEntries();
-		if (activeEntries.length >= this.byId.size) return;
+		if (activeEntries.length >= this.idToPos.size) return;
 		const activeIds = new Set<string>();
 		for (const entry of activeEntries) {
 			activeIds.add(entry.id);
 		}
-		for (const entry of this.fileEntries) {
-			if (entry.type === "session") continue;
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
+			if (!entry || entry.type === "session") continue;
 			if (activeIds.has(entry.id)) continue;
 			if (this.coldFastIds.has(entry.id) || this.coldEntryRestorers.has(entry.id)) continue;
 			const span = this.entryByteSpans.get(entry.id);
@@ -2931,10 +4560,11 @@ export class SessionManager {
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
+				if (!entry) continue;
 				const buf = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
 				writeFileSync(fd, buf);
 				if (entry.type !== "session") {
-					this.entryByteSpans.set(entry.id, { offset, length: buf.length - 1 });
+					this.entryByteSpans.set(entry.id, offset, buf.length - 1);
 				}
 				offset += buf.length;
 			}
@@ -2985,9 +4615,18 @@ export class SessionManager {
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
 	private _hasConversation(): boolean {
-		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
-		);
+		const cold = this.coldStore;
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const e = this.fileEntries[i];
+			if (e) {
+				if (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")) {
+					return true;
+				}
+			} else if (cold && i < cold.kinds.length && cold.kinds[i] === NATIVE_ROW_KIND_ASSISTANT) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	_persist(entry: SessionEntry): void {
@@ -3001,10 +4640,11 @@ export class SessionManager {
 			const fd = openSync(this.sessionFile, "wx");
 			try {
 				for (const e of this.fileEntries) {
+					if (!e) continue;
 					const buf = Buffer.from(`${JSON.stringify(e)}\n`, "utf8");
 					writeFileSync(fd, buf);
 					if (e.type !== "session") {
-						this.entryByteSpans.set(e.id, { offset, length: buf.length - 1 });
+						this.entryByteSpans.set(e.id, offset, buf.length - 1);
 					}
 					offset += buf.length;
 				}
@@ -3017,15 +4657,16 @@ export class SessionManager {
 			const buf = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
 			const offset = this.persistedFileBytes;
 			appendFileSync(this.sessionFile, buf);
-			this.entryByteSpans.set(entry.id, { offset, length: buf.length - 1 });
+			this.entryByteSpans.set(entry.id, offset, buf.length - 1);
 			this.persistedFileBytes = offset + buf.length;
 		}
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
 		const previousLeafId = this.leafId;
+		const pos = this.fileEntries.length;
 		this.fileEntries.push(entry);
-		this.byId.set(entry.id, entry);
+		this.idToPos.set(entry.id, pos);
 		this.leafId = entry.id;
 		try {
 			this._persist(entry);
@@ -3033,9 +4674,12 @@ export class SessionManager {
 			// Keep memory in line with the file: an entry that was not written must not become the
 			// parent of later entries, or the file would hold entries pointing to a missing parent.
 			this.fileEntries.pop();
-			this.byId.delete(entry.id);
+			this.idToPos.delete(entry.id);
 			this.leafId = previousLeafId;
 			throw error;
+		}
+		if (entry.type === "session_info") {
+			this.cachedSessionName = entry.name?.trim() || undefined;
 		}
 		if (
 			this.cachedLeafSettings &&
@@ -3068,7 +4712,7 @@ export class SessionManager {
 	appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
 		const entry: SessionMessageEntry = {
 			type: "message",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			message,
@@ -3081,7 +4725,7 @@ export class SessionManager {
 	appendThinkingLevelChange(thinkingLevel: string): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			thinkingLevel,
@@ -3094,7 +4738,7 @@ export class SessionManager {
 	appendModelChange(provider: string, modelId: string): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			provider,
@@ -3108,7 +4752,7 @@ export class SessionManager {
 	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): UsageEntry {
 		const entry: UsageEntry = {
 			type: "usage",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			kind,
@@ -3132,7 +4776,7 @@ export class SessionManager {
 	): string {
 		const timestamp = new Date().toISOString();
 		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
-		const id = generateId(this.byId);
+		const id = generateId(this.idToPos);
 		const entry: CompactionEntry<T> = {
 			type: "compaction",
 			id,
@@ -3157,7 +4801,7 @@ export class SessionManager {
 			type: "custom",
 			customType,
 			data,
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
@@ -3170,7 +4814,7 @@ export class SessionManager {
 		const sanitizedName = name.replace(/[\r\n]+/g, " ").trim();
 		const entry: SessionInfoEntry = {
 			type: "session_info",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			name: sanitizedName,
@@ -3181,16 +4825,9 @@ export class SessionManager {
 
 	/** Get the current session name from the latest session_info entry, if any. */
 	getSessionName(): string | undefined {
-		// Walk entries in reverse to find the latest session_info entry.
-		// Empty names explicitly clear the session title. Reads fileEntries directly: the footer
-		// calls this on every frame, and getEntries() copies the whole session.
-		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
-			const entry = this.fileEntries[i];
-			if (entry.type === "session_info") {
-				return entry.name?.trim() || undefined;
-			}
-		}
-		return undefined;
+		// Maintained incrementally in _buildIndex() and _appendEntry() so every-frame footer
+		// renders read the current session title in O(1) instead of scanning all entries.
+		return this.cachedSessionName;
 	}
 
 	/**
@@ -3213,7 +4850,7 @@ export class SessionManager {
 			content,
 			display,
 			details,
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
@@ -3231,7 +4868,7 @@ export class SessionManager {
 		) {
 			throw new Error("Context edit replacement must be null or contain string/array content");
 		}
-		const target = this.byId.get(targetId);
+		const target = this.getEntry(targetId);
 		if (!target) throw new Error(`Entry ${targetId} not found`);
 		if (!this.getBranch().some((entry) => entry.id === targetId)) {
 			throw new Error(`Entry ${targetId} is not on the active branch`);
@@ -3252,7 +4889,7 @@ export class SessionManager {
 				: replacement;
 		const entry: ContextEditEntry = {
 			type: "context_edit",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			targetId,
@@ -3271,11 +4908,17 @@ export class SessionManager {
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
-		return this.leafId ? this.byId.get(this.leafId) : undefined;
+		return this.leafId ? this.getEntry(this.leafId) : undefined;
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
-		return this.byId.get(id);
+		const pos = this.idToPos.get(id);
+		if (pos === undefined) return undefined;
+		const entry = this.fileEntries[pos];
+		if (entry !== null && entry !== undefined) {
+			return entry.type === "session" ? undefined : entry;
+		}
+		return this.coldStore?.materializeEntry(pos) ?? undefined;
 	}
 
 	/**
@@ -3283,9 +4926,22 @@ export class SessionManager {
 	 */
 	getChildren(parentId: string): SessionEntry[] {
 		const children: SessionEntry[] = [];
-		for (const entry of this.byId.values()) {
-			if (entry.parentId === parentId) {
-				children.push(entry);
+		const targetPos = this.idToPos.get(parentId);
+		const cold = this.coldStore;
+		for (const pos of this.idToPos.values()) {
+			const entry = this.fileEntries[pos];
+			if (entry !== null && entry !== undefined) {
+				if (entry.type !== "session" && entry.parentId === parentId) {
+					children.push(entry);
+				}
+			} else if (cold) {
+				const pPos = cold.parentPos[pos]!;
+				if (
+					(targetPos !== undefined && pPos === targetPos) ||
+					(pPos === -2 && cold.parentOverrides?.get(pos) === parentId)
+				) {
+					children.push(cold.buildShell(pos));
+				}
 			}
 		}
 		return children;
@@ -3304,12 +4960,12 @@ export class SessionManager {
 	 * Pass undefined or empty string to clear the label.
 	 */
 	appendLabelChange(targetId: string, label: string | undefined): string {
-		if (!this.byId.has(targetId)) {
+		if (!this.idToPos.has(targetId)) {
 			throw new Error(`Entry ${targetId} not found`);
 		}
 		const entry: LabelEntry = {
 			type: "label",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			targetId,
@@ -3334,10 +4990,12 @@ export class SessionManager {
 	getBranch(fromId?: string): SessionEntry[] {
 		const path: SessionEntry[] = [];
 		const startId = fromId ?? this.leafId;
-		let current = startId ? this.byId.get(startId) : undefined;
-		while (current) {
-			path.push(current);
-			current = current.parentId ? this.byId.get(current.parentId) : undefined;
+		let pos = startId ? (this.idToPos.get(startId) ?? -1) : -1;
+		while (pos >= 0) {
+			path.push(this._getShellOrEntryAt(pos));
+			const nextPos = this._getParentPos(pos);
+			if (nextPos === pos) break;
+			pos = nextPos;
 		}
 		path.reverse();
 		return path;
@@ -3369,8 +5027,9 @@ export class SessionManager {
 		let model: { provider: string; modelId: string } | null | undefined;
 		let settingsResolved = !needSettings;
 
-		let current = this.byId.get(startId);
-		while (current) {
+		let pos = this.idToPos.get(startId) ?? -1;
+		while (pos >= 0) {
+			const current = this._getShellOrEntryAt(pos);
 			if (!settingsResolved) {
 				if (cached && current.id === cached.leafId) {
 					if (thinkingLevel === undefined) thinkingLevel = cached.thinkingLevel;
@@ -3414,7 +5073,9 @@ export class SessionManager {
 			if (latestCompaction && foundFirstKept && settingsResolved) {
 				break;
 			}
-			current = current.parentId ? this.byId.get(current.parentId) : undefined;
+			const nextPos = this._getParentPos(pos);
+			if (nextPos === pos) break;
+			pos = nextPos;
 		}
 
 		const resolvedThinking = thinkingLevel ?? "off";
@@ -3500,13 +5161,16 @@ export class SessionManager {
 	 * Get session header.
 	 */
 	getHeader(): SessionHeader | null {
-		const h = this.fileEntries.find((e) => e.type === "session");
-		return h ? (h as SessionHeader) : null;
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const e = this.fileEntries[i];
+			if (e && e.type === "session") return e;
+		}
+		return null;
 	}
 
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
 	getEntryCount(): number {
-		return this.byId.size;
+		return this.idToPos.size;
 	}
 
 	/**
@@ -3519,7 +5183,7 @@ export class SessionManager {
 
 	/** Number of inactive/pre-compaction entries with dehydrated cold payloads on disk. */
 	getColdEntryCount(): number {
-		return this.coldFastIds.size + this.coldEntryRestorers.size;
+		return (this.coldStore?.coldCount ?? 0) + this.coldFastIds.size + this.coldEntryRestorers.size;
 	}
 
 	/**
@@ -3527,19 +5191,27 @@ export class SessionManager {
 	 * without allocating a shallow copy array like `getEntries()`.
 	 */
 	forEachEntry(callback: (entry: SessionEntry) => void, startIndex = 0): void {
+		const cold = this.coldStore;
 		if (this.hasOnlyLeadingHeader) {
 			const start = Math.max(0, startIndex) + 1;
+			if (!cold || cold.coldCount === 0) {
+				for (let i = start; i < this.fileEntries.length; i++) {
+					callback(this.fileEntries[i] as SessionEntry);
+				}
+				return;
+			}
 			for (let i = start; i < this.fileEntries.length; i++) {
-				callback(this.fileEntries[i] as SessionEntry);
+				const entry = this.fileEntries[i];
+				callback(entry !== null ? (entry as SessionEntry) : cold.buildShell(i));
 			}
 			return;
 		}
 		let seen = 0;
 		for (let i = 0; i < this.fileEntries.length; i++) {
-			const entry = this.fileEntries[i];
-			if (entry.type === "session") continue;
+			const raw = this.fileEntries[i];
+			if (raw !== null && raw.type === "session") continue;
 			if (seen >= startIndex) {
-				callback(entry);
+				callback(raw !== null ? raw : cold!.buildShell(i));
 			}
 			seen++;
 		}
@@ -3550,9 +5222,11 @@ export class SessionManager {
 	 * Stops early when `callback` returns `true`.
 	 */
 	forEachEntryReverse(callback: (entry: SessionEntry) => boolean | undefined): void {
+		const cold = this.coldStore;
 		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
-			const entry = this.fileEntries[i];
-			if (entry.type === "session") continue;
+			const raw = this.fileEntries[i];
+			if (raw !== null && raw.type === "session") continue;
+			const entry = raw !== null ? raw : cold!.buildShell(i);
 			if (callback(entry) === true) return;
 		}
 	}
@@ -3563,7 +5237,21 @@ export class SessionManager {
 	 * change the leaf pointer. Entries cannot be modified or deleted.
 	 */
 	getEntries(): SessionEntry[] {
-		return this.fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+		const cold = this.coldStore;
+		if (!cold || cold.coldCount === 0) {
+			if (this.hasOnlyLeadingHeader) {
+				return this.fileEntries.slice(1) as SessionEntry[];
+			}
+			return this.fileEntries.filter((e): e is SessionEntry => e !== null && e.type !== "session");
+		}
+		const start = this.hasOnlyLeadingHeader ? 1 : 0;
+		const out: SessionEntry[] = [];
+		for (let i = start; i < this.fileEntries.length; i++) {
+			const raw = this.fileEntries[i];
+			if (raw !== null && raw.type === "session") continue;
+			out.push(raw !== null ? raw : cold.buildShell(i));
+		}
+		return out;
 	}
 
 	/**
@@ -3572,37 +5260,102 @@ export class SessionManager {
 	 * Orphaned entries (broken parent chain) are also returned as roots.
 	 */
 	getTree(): SessionTreeNode[] {
-		const nodeMap = new Map<string, SessionTreeNode>();
+		const len = this.fileEntries.length;
+		const cold = this.coldStore;
+		const nodesByPos = new Array<SessionTreeNode | undefined>(len);
 		const roots: SessionTreeNode[] = [];
 		const multiChildNodes: SessionTreeNode[] = [];
+		const unresolved: Array<{ node: SessionTreeNode; parentId: string }> = [];
+		const hasLabels = this.labelsById.size > 0;
+		const start = this.hasOnlyLeadingHeader ? 1 : 0;
 
-		// Create nodes with resolved labels without copying fileEntries via getEntries().
-		for (let i = 0; i < this.fileEntries.length; i++) {
-			const entry = this.fileEntries[i];
-			if (entry.type === "session") continue;
-			const label = this.labelsById.get(entry.id);
-			const labelTimestamp = this.labelTimestampsById.get(entry.id);
-			nodeMap.set(entry.id, { entry, children: [], label, labelTimestamp });
-		}
+		// Single-pass node creation + O(1) array-indexed parent linking when coldStore is present.
+		for (let i = start; i < len; i++) {
+			const raw = this.fileEntries[i];
+			if (raw !== null && raw.type === "session") continue;
 
-		// Build tree and record only branching parents that actually need child sorting.
-		for (let i = 0; i < this.fileEntries.length; i++) {
-			const entry = this.fileEntries[i];
-			if (entry.type === "session") continue;
-			const node = nodeMap.get(entry.id)!;
-			if (entry.parentId === null || entry.parentId === entry.id) {
-				roots.push(node);
+			let entry: SessionEntry;
+			let id: string;
+			let parentPos: number;
+			let unresolvedParentId: string | null = null;
+
+			if (raw !== null) {
+				entry = raw;
+				id = raw.id;
+				if (raw.parentId === null || raw.parentId === id) {
+					parentPos = -1;
+				} else {
+					const p = this.idToPos.get(raw.parentId);
+					if (p !== undefined && p < i) {
+						parentPos = p;
+					} else {
+						parentPos = -2;
+						unresolvedParentId = raw.parentId;
+					}
+				}
 			} else {
-				const parent = nodeMap.get(entry.parentId);
+				entry = cold!.buildShell(i);
+				id = cold!.ids[i]!;
+				const p = cold!.parentPos[i]!;
+				if (p === -1 || p === i) {
+					parentPos = -1;
+				} else if (p >= 0 && p < i) {
+					parentPos = p;
+				} else {
+					parentPos = -2;
+					unresolvedParentId = p >= 0 ? (cold!.ids[p] ?? null) : (cold!.parentOverrides?.get(i) ?? null);
+				}
+			}
+
+			const node: SessionTreeNode = hasLabels
+				? {
+						entry,
+						children: [],
+						label: this.labelsById.get(id),
+						labelTimestamp: this.labelTimestampsById.get(id),
+					}
+				: { entry, children: [], label: undefined, labelTimestamp: undefined };
+			nodesByPos[i] = node;
+
+			if (parentPos >= 0) {
+				const parent = nodesByPos[parentPos];
 				if (parent) {
 					parent.children.push(node);
 					if (parent.children.length === 2) {
 						multiChildNodes.push(parent);
 					}
-				} else {
-					// Orphan - treat as root
-					roots.push(node);
+					continue;
 				}
+			}
+			roots.push(node);
+			if (parentPos === -2 && unresolvedParentId !== null && unresolvedParentId !== id) {
+				unresolved.push({ node, parentId: unresolvedParentId });
+			}
+		}
+
+		if (unresolved.length > 0) {
+			let reparented: Set<SessionTreeNode> | undefined;
+			for (let i = 0; i < unresolved.length; i++) {
+				const item = unresolved[i]!;
+				const pPos = this.idToPos.get(item.parentId);
+				const parent = pPos !== undefined ? nodesByPos[pPos] : undefined;
+				if (parent && parent !== item.node) {
+					parent.children.push(item.node);
+					if (parent.children.length === 2) {
+						multiChildNodes.push(parent);
+					}
+					if (!reparented) reparented = new Set();
+					reparented.add(item.node);
+				}
+			}
+			if (reparented) {
+				let write = 0;
+				for (let i = 0; i < roots.length; i++) {
+					if (!reparented.has(roots[i]!)) {
+						roots[write++] = roots[i]!;
+					}
+				}
+				roots.length = write;
 			}
 		}
 
@@ -3627,7 +5380,7 @@ export class SessionManager {
 	 * are not modified or deleted.
 	 */
 	branch(branchFromId: string): void {
-		if (!this.byId.has(branchFromId)) {
+		if (!this.idToPos.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
@@ -3656,14 +5409,14 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
-		if (branchFromId !== null && !this.byId.has(branchFromId)) {
+		if (branchFromId !== null && !this.idToPos.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		const fromId = this.leafId ?? "root";
 		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
-			id: generateId(this.byId),
+			id: generateId(this.idToPos),
 			parentId: branchFromId,
 			timestamp: new Date().toISOString(),
 			fromId,
@@ -3690,7 +5443,10 @@ export class SessionManager {
 			throw new Error(`Entry ${leafId} not found`);
 		}
 		// Materialize any cold payloads before copying the path into a new session file or memory.
-		this._rehydrateEntries(path);
+		for (let i = 0; i < path.length; i++) {
+			const mat = this._rehydrateEntry(path[i]!.id);
+			if (mat) path[i] = mat;
+		}
 
 		// Filter out LabelEntry from path - we'll recreate them from the resolved map.
 		// Because labels are real tree entries, later entries can be children of labels;
@@ -3766,6 +5522,7 @@ export class SessionManager {
 			}
 
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+			this.coldStore = null;
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
 			this.entriesEpoch++;
@@ -3805,6 +5562,7 @@ export class SessionManager {
 			parentId = labelEntry.id;
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+		this.coldStore = null;
 		this.sessionId = newSessionId;
 		this.entriesEpoch++;
 		this.entryByteSpans.clear();
@@ -4067,13 +5825,16 @@ export class SessionManager {
 				(info, index) => {
 					loaded++;
 					if (index === 0) firstCandidateLoaded = true;
-					if (info) partialSessions.push(info);
-					const publishPartial =
-						firstCandidateLoaded &&
-						(index === 0 || loaded % ALL_SESSION_LIST_PUBLISH_INTERVAL === 0 || loaded === totalFiles);
-					progress?.(loaded, totalFiles, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
+					if (progress) {
+						if (info) partialSessions.push(info);
+						const publishPartial =
+							firstCandidateLoaded &&
+							(index === 0 || loaded % ALL_SESSION_LIST_PUBLISH_INTERVAL === 0 || loaded === totalFiles);
+						progress(loaded, totalFiles, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
+					}
 				},
 				abortSignal,
+				progress !== undefined,
 			);
 
 			return sortSessionInfos(results.filter((info): info is SessionInfo => info !== null));

@@ -1,6 +1,13 @@
-import { compare, valid } from "semver";
+import { createRequire } from "node:module";
 import { fetchWithRetry } from "./management-http.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
+
+const require = createRequire(import.meta.url);
+let semverModule: typeof import("semver") | undefined;
+function getSemver(): typeof import("semver") {
+	semverModule ??= require("semver") as typeof import("semver");
+	return semverModule;
+}
 
 const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
 const DEFAULT_VERSION_CHECK_TIMEOUT_MS = 10000;
@@ -32,12 +39,13 @@ export function formatVersionCheckError(error: unknown): string {
 }
 
 export function comparePackageVersions(leftVersion: string, rightVersion: string): number | undefined {
-	const left = valid(leftVersion.trim());
-	const right = valid(rightVersion.trim());
+	const semver = getSemver();
+	const left = semver.valid(leftVersion.trim());
+	const right = semver.valid(rightVersion.trim());
 	if (!left || !right) {
 		return undefined;
 	}
-	return compare(left, right);
+	return semver.compare(left, right);
 }
 
 export function isNewerPackageVersion(candidateVersion: string, currentVersion: string): boolean {

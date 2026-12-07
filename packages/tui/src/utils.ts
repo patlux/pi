@@ -306,14 +306,58 @@ function graphemesOf(text: string): Iterable<string> {
 	return isStandaloneGraphemeRun(text) ? text : segmentGraphemes(text);
 }
 
-// Widths of single non-ASCII BMP characters (bounded by 64K code units) and multi-unit clusters (e.g. surrogate-pair emoji).
+// Widths of single non-ASCII BMP characters (bounded by 64K code units), standalone surrogate-pair emojis,
+// and multi-unit clusters (e.g. ZWJ / VS16 emoji sequences).
 const singleUnitWidths = new Map<number, number>();
+const surrogatePairWidths = new Map<number, number>();
 const MULTI_UNIT_WIDTH_CACHE_SIZE = 512;
 const multiUnitWidths = new Map<string, number>();
 
+/**
+ * Whether `str[i..i+1]` is a Plane-1 standalone emoji surrogate pair (U+1F300..U+1FAFF excluding
+ * Fitzpatrick skin-tone modifiers U+1F3FB..U+1F3FF and regional indicators U+1F1E6..U+1F1FF).
+ * By UAX #29 these never join backward with standalone units, and never join forward when the
+ * following unit is a standalone unit, emoji pair, tab, ANSI escape, or end-of-string.
+ */
+function isStandaloneEmojiPairAt(str: string, i: number, len: number): boolean {
+	if (i + 1 >= len) return false;
+	const hi = str.charCodeAt(i);
+	if (hi === 0xd83d) {
+		const lo = str.charCodeAt(i + 1);
+		return lo >= 0xdc00 && lo <= 0xdfff;
+	}
+	if (hi === 0xd83c) {
+		const lo = str.charCodeAt(i + 1);
+		return lo >= 0xdf00 && lo <= 0xdffa;
+	}
+	if (hi === 0xd83e) {
+		const lo = str.charCodeAt(i + 1);
+		return lo >= 0xdc00 && lo <= 0xdeff;
+	}
+	return false;
+}
+
+function getSurrogatePairWidth(str: string, i: number): number {
+	const key = (str.charCodeAt(i) << 16) | str.charCodeAt(i + 1);
+	let width = surrogatePairWidths.get(key);
+	if (width === undefined) {
+		width = clusterWidth(str.slice(i, i + 2));
+		surrogatePairWidths.set(key, width);
+	}
+	return width;
+}
+
+function isFastCjkBreakCode(code: number): boolean {
+	return (
+		(code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3041 && code <= 0x3096) || (code >= 0x30a0 && code <= 0x30ff)
+	);
+}
+
 function getSingleUnitWidth(code: number): number {
 	if (code >= 0x20 && code <= 0x7e) return 1;
+	if (code >= 0xa1 && code <= 0x2ff && code !== 0xad) return 1;
 	if (code === 0x09) return 3;
+	if (isFastCjkBreakCode(code)) return 2;
 	let width = singleUnitWidths.get(code);
 	if (width === undefined) {
 		width = clusterWidth(String.fromCharCode(code));
@@ -666,6 +710,9 @@ function simpleVisibleWidth(str: string): number {
 		} else if (isStandaloneGraphemeUnit(code)) {
 			width += getSingleUnitWidth(code);
 			i++;
+		} else if (isStandaloneEmojiPairAt(str, i, len) && isStandaloneOrBreakOrEmojiAt(str, i + 2, len)) {
+			width += getSurrogatePairWidth(str, i);
+			i += 2;
 		} else {
 			return -1;
 		}
@@ -767,59 +814,74 @@ function getActiveOsc8Close(prefix: string): string {
 /**
  * Track active ANSI SGR codes to preserve styling across line breaks.
  */
+const SGR_BOLD = 1 << 0;
+const SGR_DIM = 1 << 1;
+const SGR_ITALIC = 1 << 2;
+const SGR_UNDERLINE = 1 << 3;
+const SGR_BLINK = 1 << 4;
+const SGR_INVERSE = 1 << 5;
+const SGR_HIDDEN = 1 << 6;
+const SGR_STRIKETHROUGH = 1 << 7;
+const SGR_LINE_END_RESET_MASK = SGR_UNDERLINE | SGR_STRIKETHROUGH;
+
 class AnsiCodeTracker {
-	// Track individual attributes separately so we can reset them specifically
-	private bold = false;
-	private dim = false;
-	private italic = false;
-	private underline = false;
-	private blink = false;
-	private inverse = false;
-	private hidden = false;
-	private strikethrough = false;
+	private attrs = 0;
 	private fgColor: string | null = null; // Stores the full code like "31" or "38;5;240"
 	private bgColor: string | null = null; // Stores the full code like "41" or "48;5;240"
 	private activeHyperlink: ActiveHyperlink | null = null;
 
 	process(ansiCode: string): void {
-		const len = ansiCode.length;
-		if (len < 3 || ansiCode.charCodeAt(0) !== 0x1b) return;
-		const second = ansiCode.charCodeAt(1);
+		this.processSlice(ansiCode, 0, ansiCode.length);
+	}
+
+	processSlice(str: string, start: number, len: number): void {
+		if (len < 3 || str.charCodeAt(start) !== 0x1b) return;
+		const second = str.charCodeAt(start + 1);
 
 		// OSC 8 hyperlink: \x1b]8;;<url>\x1b\\ (open) or \x1b]8;;\x1b\\ (close).
 		if (second === 0x5d) {
-			const hyperlink = parseOsc8Hyperlink(ansiCode);
+			// Zero-alloc fast path for standard OSC 8 close: `\x1b]8;;\x07` (len 6) or `\x1b]8;;\x1b\\` (len 7).
+			if (
+				(len === 6 || len === 7) &&
+				str.charCodeAt(start + 2) === 0x38 &&
+				str.charCodeAt(start + 3) === 0x3b &&
+				str.charCodeAt(start + 4) === 0x3b
+			) {
+				this.activeHyperlink = null;
+				return;
+			}
+			const hyperlink = parseOsc8Hyperlink(str.slice(start, start + len));
 			if (hyperlink !== undefined) {
 				this.activeHyperlink = hyperlink;
 			}
 			return;
 		}
 
-		if (second !== 0x5b || ansiCode.charCodeAt(len - 1) !== 0x6d) {
+		const end = start + len - 1;
+		if (second !== 0x5b || str.charCodeAt(end) !== 0x6d) {
 			return;
 		}
 
 		// Fast path for full resets: "\x1b[m" or "\x1b[0m"
-		if (len === 3 || (len === 4 && ansiCode.charCodeAt(2) === 0x30)) {
+		if (len === 3 || (len === 4 && str.charCodeAt(start + 2) === 0x30)) {
 			this.reset();
 			return;
 		}
 
-		// Parse semicolon-separated SGR numeric parameters without regex or split allocations.
+		// Parse semicolon-separated SGR numeric parameters without regex or substring allocations.
 		// Validate characters are strictly digits/semicolons (matches /\x1b\[([\d;]*)m/).
-		const end = len - 1;
-		for (let k = 2; k < end; k++) {
-			const ch = ansiCode.charCodeAt(k);
+		for (let k = start + 2; k < end; k++) {
+			const ch = str.charCodeAt(k);
 			if (ch !== 0x3b && (ch < 0x30 || ch > 0x39)) return;
 		}
 
-		let pos = 2;
+		let pos = start + 2;
 		while (pos < end) {
 			const paramStart = pos;
 			let code = 0;
 			let hasDigits = false;
 			while (pos < end) {
-				const ch = ansiCode.charCodeAt(pos);
+				const ch = str.charCodeAt(pos);
 				if (ch === 0x3b) break;
 				code = code * 10 + (ch - 0x30);
 				hasDigits = true;
@@ -834,15 +896,15 @@ class AnsiCodeTracker {
 			// Handle 256-color and RGB codes which consume multiple parameters
 			if ((code === 38 || code === 48) && pos < end) {
 				const modeStart = pos + 1;
-				let modeEnd = ansiCode.indexOf(";", modeStart);
+				let modeEnd = str.indexOf(";", modeStart);
 				if (modeEnd === -1 || modeEnd > end) modeEnd = end;
 				if (modeEnd === modeStart + 1) {
-					const modeChar = ansiCode.charCodeAt(modeStart);
+					const modeChar = str.charCodeAt(modeStart);
 					if (modeChar === 0x35 && modeEnd < end) {
 						// 256 color: 38;5;N or 48;5;N
-						let nEnd = ansiCode.indexOf(";", modeEnd + 1);
+						let nEnd = str.indexOf(";", modeEnd + 1);
 						if (nEnd === -1 || nEnd > end) nEnd = end;
-						const colorCode = ansiCode.slice(paramStart, nEnd);
+						const colorCode = str.slice(paramStart, nEnd);
 						if (code === 38) this.fgColor = colorCode;
 						else this.bgColor = colorCode;
 						pos = nEnd < end ? nEnd + 1 : end;
@@ -850,13 +912,13 @@ class AnsiCodeTracker {
 					}
 					if (modeChar === 0x32 && modeEnd < end) {
 						// RGB color: 38;2;R;G;B or 48;2;R;G;B
-						const rEnd = ansiCode.indexOf(";", modeEnd + 1);
+						const rEnd = str.indexOf(";", modeEnd + 1);
 						if (rEnd !== -1 && rEnd < end) {
-							const gEnd = ansiCode.indexOf(";", rEnd + 1);
+							const gEnd = str.indexOf(";", rEnd + 1);
 							if (gEnd !== -1 && gEnd < end) {
-								let bEnd = ansiCode.indexOf(";", gEnd + 1);
+								let bEnd = str.indexOf(";", gEnd + 1);
 								if (bEnd === -1 || bEnd > end) bEnd = end;
-								const colorCode = ansiCode.slice(paramStart, bEnd);
+								const colorCode = str.slice(paramStart, bEnd);
 								if (code === 38) this.fgColor = colorCode;
 								else this.bgColor = colorCode;
 								pos = bEnd < end ? bEnd + 1 : end;
@@ -873,53 +935,52 @@ class AnsiCodeTracker {
 					this.reset();
 					break;
 				case 1:
-					this.bold = true;
+					this.attrs |= SGR_BOLD;
 					break;
 				case 2:
-					this.dim = true;
+					this.attrs |= SGR_DIM;
 					break;
 				case 3:
-					this.italic = true;
+					this.attrs |= SGR_ITALIC;
 					break;
 				case 4:
-					this.underline = true;
+					this.attrs |= SGR_UNDERLINE;
 					break;
 				case 5:
-					this.blink = true;
+					this.attrs |= SGR_BLINK;
 					break;
 				case 7:
-					this.inverse = true;
+					this.attrs |= SGR_INVERSE;
 					break;
 				case 8:
-					this.hidden = true;
+					this.attrs |= SGR_HIDDEN;
 					break;
 				case 9:
-					this.strikethrough = true;
+					this.attrs |= SGR_STRIKETHROUGH;
 					break;
 				case 21:
-					this.bold = false;
+					this.attrs &= ~SGR_BOLD;
 					break; // Some terminals
 				case 22:
-					this.bold = false;
-					this.dim = false;
+					this.attrs &= ~(SGR_BOLD | SGR_DIM);
 					break;
 				case 23:
-					this.italic = false;
+					this.attrs &= ~SGR_ITALIC;
 					break;
 				case 24:
-					this.underline = false;
+					this.attrs &= ~SGR_UNDERLINE;
 					break;
 				case 25:
-					this.blink = false;
+					this.attrs &= ~SGR_BLINK;
 					break;
 				case 27:
-					this.inverse = false;
+					this.attrs &= ~SGR_INVERSE;
 					break;
 				case 28:
-					this.hidden = false;
+					this.attrs &= ~SGR_HIDDEN;
 					break;
 				case 29:
-					this.strikethrough = false;
+					this.attrs &= ~SGR_STRIKETHROUGH;
 					break;
 				case 39:
 					this.fgColor = null;
@@ -943,14 +1004,7 @@ class AnsiCodeTracker {
 	}
 
 	private reset(): void {
-		this.bold = false;
-		this.dim = false;
-		this.italic = false;
-		this.underline = false;
-		this.blink = false;
-		this.inverse = false;
-		this.hidden = false;
-		this.strikethrough = false;
+		this.attrs = 0;
 		this.fgColor = null;
 		this.bgColor = null;
 		// SGR reset does not affect OSC 8 hyperlink state
@@ -958,28 +1012,45 @@ class AnsiCodeTracker {
 
 	/** Clear all state for reuse. */
 	clear(): void {
-		this.reset();
+		this.attrs = 0;
+		this.fgColor = null;
+		this.bgColor = null;
 		this.activeHyperlink = null;
 	}
 
 	getActiveCodes(): string {
-		const codes: string[] = [];
-		if (this.bold) codes.push("1");
-		if (this.dim) codes.push("2");
-		if (this.italic) codes.push("3");
-		if (this.underline) codes.push("4");
-		if (this.blink) codes.push("5");
-		if (this.inverse) codes.push("7");
-		if (this.hidden) codes.push("8");
-		if (this.strikethrough) codes.push("9");
-		if (this.fgColor) codes.push(this.fgColor);
-		if (this.bgColor) codes.push(this.bgColor);
-
-		let result = codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
-		if (this.activeHyperlink) {
-			result += formatOsc8Hyperlink(this.activeHyperlink);
+		const attrs = this.attrs;
+		const fg = this.fgColor;
+		const bg = this.bgColor;
+		const link = this.activeHyperlink;
+		if (attrs === 0 && fg === null && bg === null) {
+			return link ? formatOsc8Hyperlink(link) : "";
 		}
-		return result;
+		// Fast paths for the common single-code cases (0 array allocations).
+		if (attrs === 0 && bg === null && link === null) {
+			return `\x1b[${fg}m`;
+		}
+		if (fg === null && bg === null && link === null) {
+			if (attrs === SGR_BOLD) return "\x1b[1m";
+			if (attrs === SGR_DIM) return "\x1b[2m";
+			if (attrs === SGR_ITALIC) return "\x1b[3m";
+		}
+		let params = "";
+		if (attrs !== 0) {
+			if (attrs & SGR_BOLD) params = "1";
+			if (attrs & SGR_DIM) params = params ? `${params};2` : "2";
+			if (attrs & SGR_ITALIC) params = params ? `${params};3` : "3";
+			if (attrs & SGR_UNDERLINE) params = params ? `${params};4` : "4";
+			if (attrs & SGR_BLINK) params = params ? `${params};5` : "5";
+			if (attrs & SGR_INVERSE) params = params ? `${params};7` : "7";
+			if (attrs & SGR_HIDDEN) params = params ? `${params};8` : "8";
+			if (attrs & SGR_STRIKETHROUGH) params = params ? `${params};9` : "9";
+		}
+		if (fg !== null) params = params ? `${params};${fg}` : fg;
+		if (bg !== null) params = params ? `${params};${bg}` : bg;
+
+		const sgr = params ? `\x1b[${params}m` : "";
+		return link ? sgr + formatOsc8Hyperlink(link) : sgr;
 	}
 
 	getActiveBackgroundCode(): string {
@@ -987,19 +1058,7 @@ class AnsiCodeTracker {
 	}
 
 	hasActiveCodes(): boolean {
-		return (
-			this.bold ||
-			this.dim ||
-			this.italic ||
-			this.underline ||
-			this.blink ||
-			this.inverse ||
-			this.hidden ||
-			this.strikethrough ||
-			this.fgColor !== null ||
-			this.bgColor !== null ||
-			this.activeHyperlink !== null
-		);
+		return this.attrs !== 0 || this.fgColor !== null || this.bgColor !== null || this.activeHyperlink !== null;
 	}
 
 	/**
@@ -1009,15 +1068,20 @@ class AnsiCodeTracker {
 	 * Returns empty string if no attributes need closing.
 	 */
 	getLineEndReset(): string {
+		const attrs = this.attrs;
+		const link = this.activeHyperlink;
+		if ((attrs & SGR_LINE_END_RESET_MASK) === 0 && link === null) {
+			return "";
+		}
 		let result = "";
-		if (this.underline) {
+		if (attrs & SGR_UNDERLINE) {
 			result += "\x1b[24m"; // Underline off only
 		}
-		if (this.strikethrough) {
+		if (attrs & SGR_STRIKETHROUGH) {
 			result += "\x1b[29m"; // Strikethrough off only, re-opened at line start via getActiveCodes()
 		}
-		if (this.activeHyperlink) {
-			result += formatOsc8Close(this.activeHyperlink.terminator); // Re-opened at line start via getActiveCodes()
+		if (link !== null) {
+			result += formatOsc8Close(link.terminator); // Re-opened at line start via getActiveCodes()
 		}
 		return result;
 	}
@@ -1028,7 +1092,7 @@ function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
 	while (i !== -1) {
 		const length = ansiCodeLength(text, i);
 		if (length > 0) {
-			tracker.process(text.substring(i, i + length));
+			tracker.processSlice(text, i, length);
 			i += length;
 		} else {
 			i++;
@@ -1209,7 +1273,8 @@ const pooledWrapTracker = new AnsiCodeTracker();
 function wrapPrintableAsciiSingleLine(line: string, width: number): string[] {
 	const len = line.length;
 	const wrapped: string[] = [];
-	let currentLine = "";
+	let segStart = -1;
+	let segEnd = -1;
 	let currentLen = 0;
 	let i = 0;
 
@@ -1225,9 +1290,10 @@ function wrapPrintableAsciiSingleLine(line: string, width: number): string[] {
 		const tokenLen = i - start;
 
 		if (!isSpace && tokenLen > width) {
-			if (currentLine) {
-				wrapped.push(currentLine.trimEnd());
-				currentLine = "";
+			if (segStart !== -1) {
+				wrapped.push(line.slice(segStart, segEnd).trimEnd());
+				segStart = -1;
+				segEnd = -1;
 				currentLen = 0;
 			}
 			let pos = start;
@@ -1235,30 +1301,386 @@ function wrapPrintableAsciiSingleLine(line: string, width: number): string[] {
 				wrapped.push(line.slice(pos, pos + width));
 				pos += width;
 			}
-			currentLine = line.slice(pos, i);
-			currentLen = i - pos;
+			if (pos < i) {
+				segStart = pos;
+				segEnd = i;
+				currentLen = i - pos;
+			}
 			continue;
 		}
 
 		if (currentLen + tokenLen > width && currentLen > 0) {
-			wrapped.push(currentLine.trimEnd());
+			wrapped.push(line.slice(segStart, segEnd).trimEnd());
 			if (isSpace) {
-				currentLine = "";
+				segStart = -1;
+				segEnd = -1;
 				currentLen = 0;
 				continue;
 			}
-			currentLine = line.slice(start, i);
+			segStart = start;
+			segEnd = i;
 			currentLen = tokenLen;
 		} else {
-			currentLine += line.slice(start, i);
+			if (segStart === -1) {
+				segStart = start;
+			}
+			segEnd = i;
 			currentLen += tokenLen;
 		}
 	}
 
-	if (currentLine) {
-		wrapped.push(currentLine.trimEnd());
+	if (segStart !== -1) {
+		wrapped.push(line.slice(segStart, segEnd).trimEnd());
 	}
 	return wrapped.length > 0 ? wrapped : [""];
+}
+
+/**
+ * Whether `str[pos]` starts a standalone grapheme unit, standalone Plane-1 emoji pair,
+ * tab, valid ANSI escape, or end-of-string (meaning a preceding standalone unit or emoji pair
+ * cannot combine with it under UAX #29).
+ */
+function isStandaloneOrBreakOrEmojiAt(str: string, pos: number, len: number): boolean {
+	if (pos >= len) return true;
+	const code = str.charCodeAt(pos);
+	if (code >= 0x20 && code <= 0x7e) return true;
+	if (code === 0x09) return true;
+	if (code === 0x1b) return ansiCodeLength(str, pos) > 0;
+	if (isStandaloneGraphemeUnit(code)) return true;
+	return isStandaloneEmojiPairAt(str, pos, len);
+}
+
+/**
+ * Exact visible width for strings consisting solely of standalone non-CJK BMP units
+ * (printable ASCII, Latin-1/Extended excl. NBSP/SHY, punctuation/symbols/arrows/dingbats
+ * 0x2010..0x2BFF excl. controls/whitespace/combining), standalone Plane-1 emoji pairs,
+ * tabs (0x09, width 3), and valid ANSI/OSC/APC escape sequences, or -1 otherwise.
+ */
+function isFastWrapUnit(code: number): boolean {
+	if (code >= 0x20 && code <= 0x7e) return true;
+	if (code >= 0xa1 && code <= 0x2ff) return code !== 0xad;
+	if (code >= 0x2010 && code <= 0x2bff) {
+		return (
+			!(code >= 0x2028 && code <= 0x202f) &&
+			!(code >= 0x205f && code <= 0x206f) &&
+			!(code >= 0x20d0 && code <= 0x20ff)
+		);
+	}
+	return false;
+}
+
+function asciiTabAnsiWidth(str: string): number {
+	let width = 0;
+	let i = 0;
+	const len = str.length;
+	while (i < len) {
+		const c = str.charCodeAt(i);
+		if (c >= 0x20 && c <= 0x7e) {
+			width++;
+			i++;
+		} else if (c === 0x1b) {
+			const ansiLen = ansiCodeLength(str, i);
+			if (ansiLen === 0) return -1;
+			i += ansiLen;
+		} else if (c >= 0xa1 && c <= 0x2ff && c !== 0xad) {
+			width++;
+			i++;
+		} else if (isFastCjkBreakCode(c)) {
+			width += 2;
+			i++;
+		} else if (c === 0x09) {
+			width += 3;
+			i++;
+		} else if (isFastWrapUnit(c)) {
+			// Verify symbols/dingbats are not followed by VS16/ZWJ/combining mark.
+			if (c >= 0x2010 && !isStandaloneOrBreakOrEmojiAt(str, i + 1, len)) return -1;
+			width += getSingleUnitWidth(c);
+			i++;
+		} else if (isStandaloneEmojiPairAt(str, i, len) && isStandaloneOrBreakOrEmojiAt(str, i + 2, len)) {
+			width += getSurrogatePairWidth(str, i);
+			i += 2;
+		} else {
+			return -1;
+		}
+	}
+	return width;
+}
+
+function extractAnsiCodesRange(str: string, start: number, end: number): string {
+	let result = "";
+	let i = str.indexOf("\x1b", start);
+	while (i !== -1 && i < end) {
+		const length = ansiCodeLength(str, i);
+		if (length > 0 && i + length <= end) {
+			result += str.substring(i, i + length);
+			i += length;
+		} else {
+			i++;
+		}
+		i = str.indexOf("\x1b", i);
+	}
+	return result;
+}
+
+function updateTrackerFromRange(str: string, start: number, end: number, tracker: AnsiCodeTracker): void {
+	let i = str.indexOf("\x1b", start);
+	while (i !== -1 && i < end) {
+		const length = ansiCodeLength(str, i);
+		if (length > 0 && i + length <= end) {
+			tracker.processSlice(str, i, length);
+			i += length;
+		} else {
+			i++;
+		}
+		i = str.indexOf("\x1b", i);
+	}
+}
+
+function breakLongWordAsciiRange(
+	line: string,
+	start: number,
+	end: number,
+	width: number,
+	tracker: AnsiCodeTracker,
+	wrapped: string[],
+): { tail: string; tailWidth: number } {
+	let currentLine = tracker.getActiveCodes();
+	let currentWidth = 0;
+	let segStart = -1;
+	let i = start;
+
+	while (i < end) {
+		const c = line.charCodeAt(i);
+		if (c === 0x1b) {
+			const ansiLen = ansiCodeLength(line, i);
+			if (segStart === -1) segStart = i;
+			tracker.processSlice(line, i, ansiLen);
+			i += ansiLen;
+			continue;
+		}
+		let charWidth: number;
+		let step = 1;
+		if (c >= 0x20 && c <= 0x7e) {
+			charWidth = 1;
+		} else if (c === 0x09) {
+			charWidth = 3;
+		} else if (c >= 0xd800 && c <= 0xdbff) {
+			charWidth = getSurrogatePairWidth(line, i);
+			step = 2;
+		} else {
+			charWidth = getSingleUnitWidth(c);
+		}
+		if (currentWidth + charWidth > width) {
+			if (segStart !== -1) {
+				currentLine += line.slice(segStart, i);
+				segStart = -1;
+			}
+			const lineEndReset = tracker.getLineEndReset();
+			if (lineEndReset) {
+				currentLine += lineEndReset;
+			}
+			wrapped.push(currentLine);
+			currentLine = tracker.getActiveCodes();
+			currentWidth = 0;
+		}
+		if (segStart === -1) segStart = i;
+		currentWidth += charWidth;
+		i += step;
+	}
+
+	if (segStart !== -1) {
+		currentLine += line.slice(segStart, end);
+	}
+	return { tail: currentLine, tailWidth: currentWidth };
+}
+
+/**
+ * Single-pass word wrapper for lines containing only printable ASCII, standalone non-CJK BMP units,
+ * standalone Plane-1 emoji pairs, tabs, and valid ANSI/OSC/APC sequences. Avoids allocating a
+ * `tokens[]` array, avoids per-token `visibleWidth()`/`isWhitespaceToken()` scans, and slices
+ * entire output lines directly from `line`.
+ */
+function wrapAsciiAnsiSingleLine(line: string, width: number): string[] {
+	const len = line.length;
+	const wrapped: string[] = [];
+	const tracker = pooledWrapTracker;
+	tracker.clear();
+
+	let linePrefix = "";
+	let segStart = -1;
+	let segEnd = -1;
+	let currentVisibleLength = 0;
+	let i = 0;
+
+	const materializeCurrent = (): string => {
+		if (segStart === -1) return linePrefix;
+		return linePrefix ? linePrefix + line.slice(segStart, segEnd) : line.slice(segStart, segEnd);
+	};
+
+	while (i < len) {
+		const tokStart = i;
+		let tokHasAnsi = false;
+		while (i < len && line.charCodeAt(i) === 0x1b) {
+			tokHasAnsi = true;
+			i += ansiCodeLength(line, i);
+		}
+		if (i >= len) break;
+
+		const firstCode = line.charCodeAt(i);
+		const isSpaceKind = firstCode === 0x20;
+		let tokWidth = 0;
+		let allTabs = !isSpaceKind;
+		let tokEnd = i;
+
+		if (isFastCjkBreakCode(firstCode)) {
+			tokWidth = 2;
+			allTabs = false;
+			i++;
+			tokEnd = i;
+			// Attach trailing ANSI sequences at end-of-line to this final token (matches splitIntoTokensWithAnsi).
+			if (i < len && line.charCodeAt(i) === 0x1b) {
+				let probe = i;
+				while (probe < len && line.charCodeAt(probe) === 0x1b) {
+					probe += ansiCodeLength(line, probe);
+				}
+				if (probe >= len) {
+					tokHasAnsi = true;
+					tokEnd = len;
+					i = len;
+				}
+			}
+		} else {
+			while (i < len) {
+				const c = line.charCodeAt(i);
+				if (c === 0x1b) {
+					const ansiStart = i;
+					while (i < len && line.charCodeAt(i) === 0x1b) {
+						i += ansiCodeLength(line, i);
+					}
+					if (i >= len) {
+						tokHasAnsi = true;
+						tokEnd = len;
+						break;
+					}
+					const afterAnsi = line.charCodeAt(i);
+					if (!isFastCjkBreakCode(afterAnsi) && (afterAnsi === 0x20) === isSpaceKind) {
+						tokHasAnsi = true;
+						continue;
+					}
+					i = ansiStart;
+					break;
+				}
+				if (isSpaceKind) {
+					if (c !== 0x20) break;
+					tokWidth++;
+					i++;
+					tokEnd = i;
+				} else {
+					if (c === 0x20 || isFastCjkBreakCode(c)) break;
+					if (c >= 0x21 && c <= 0x7e) {
+						tokWidth++;
+						allTabs = false;
+						i++;
+					} else if (c >= 0xa1 && c <= 0x2ff && c !== 0xad) {
+						tokWidth++;
+						allTabs = false;
+						i++;
+					} else if (c === 0x09) {
+						tokWidth += 3;
+						i++;
+					} else if (c >= 0xd800 && c <= 0xdbff) {
+						tokWidth += getSurrogatePairWidth(line, i);
+						allTabs = false;
+						i += 2;
+					} else {
+						tokWidth += getSingleUnitWidth(c);
+						allTabs = false;
+						i++;
+					}
+					tokEnd = i;
+				}
+			}
+		}
+
+		const isWhitespace = isSpaceKind || allTabs;
+
+		if (tokWidth > width && !isWhitespace) {
+			if (segStart !== -1 || linePrefix.length > 0) {
+				let flushed = materializeCurrent().trimEnd();
+				const lineEndReset = tracker.getLineEndReset();
+				if (lineEndReset) flushed += lineEndReset;
+				wrapped.push(flushed);
+				linePrefix = "";
+				segStart = -1;
+				segEnd = -1;
+				currentVisibleLength = 0;
+			}
+			const broken = breakLongWordAsciiRange(line, tokStart, tokEnd, width, tracker, wrapped);
+			linePrefix = broken.tail;
+			segStart = -1;
+			segEnd = -1;
+			currentVisibleLength = broken.tailWidth;
+			continue;
+		}
+
+		const totalNeeded = currentVisibleLength + tokWidth;
+		if (totalNeeded > width && currentVisibleLength > 0) {
+			let lineToWrap = materializeCurrent().trimEnd();
+			if (isWhitespace && tokHasAnsi) {
+				lineToWrap += extractAnsiCodesRange(line, tokStart, tokEnd);
+				updateTrackerFromRange(line, tokStart, tokEnd, tracker);
+			}
+			const lineEndReset = tracker.getLineEndReset();
+			if (lineEndReset) {
+				lineToWrap += lineEndReset;
+			}
+			wrapped.push(lineToWrap);
+			if (isWhitespace) {
+				linePrefix = tracker.getActiveCodes();
+				segStart = -1;
+				segEnd = -1;
+				currentVisibleLength = 0;
+				continue;
+			}
+			linePrefix = tracker.getActiveCodes();
+			segStart = tokStart;
+			segEnd = tokEnd;
+			currentVisibleLength = tokWidth;
+		} else if (isWhitespace && totalNeeded > width && tokHasAnsi) {
+			if (segStart !== -1) {
+				linePrefix = materializeCurrent();
+				segStart = -1;
+				segEnd = -1;
+			}
+			linePrefix += extractAnsiCodesRange(line, tokStart, tokEnd);
+		} else {
+			if (segStart === -1) {
+				segStart = tokStart;
+				segEnd = tokEnd;
+			} else if (segEnd === tokStart) {
+				segEnd = tokEnd;
+			} else {
+				linePrefix = materializeCurrent();
+				segStart = tokStart;
+				segEnd = tokEnd;
+			}
+			currentVisibleLength += tokWidth;
+		}
+
+		if (tokHasAnsi) {
+			updateTrackerFromRange(line, tokStart, tokEnd, tracker);
+		}
+	}
+
+	if (segStart !== -1 || linePrefix.length > 0) {
+		wrapped.push(materializeCurrent());
+	}
+
+	if (wrapped.length === 0) return [""];
+	for (let k = 0; k < wrapped.length; k++) {
+		wrapped[k] = wrapped[k]!.trimEnd();
+	}
+	return wrapped;
 }
 
 function wrapSingleLine(line: string, width: number): string[] {
@@ -1271,7 +1693,19 @@ function wrapSingleLine(line: string, width: number): string[] {
 		if (line.length <= width) {
 			return [line];
 		}
-		return wrapPrintableAsciiSingleLine(line, width);
+		if (width > 0) {
+			return wrapPrintableAsciiSingleLine(line, width);
+		}
+	}
+
+	if (width > 0) {
+		const fastWidth = asciiTabAnsiWidth(line);
+		if (fastWidth >= 0) {
+			if (fastWidth <= width) {
+				return [line];
+			}
+			return wrapAsciiAnsiSingleLine(line, width);
+		}
 	}
 
 	const visibleLength = visibleWidth(line);
@@ -1490,15 +1924,27 @@ export function applyBackgroundToLine(line: string, width: number, bgFn: (text: 
  * @param pad - If true, pad result with spaces to exactly maxWidth (default: false)
  * @returns Truncated text, optionally padded to exactly maxWidth
  */
-/** Fast 1-pass truncate for strings containing only printable ASCII, tabs, standalone BMP units, and ANSI escapes. Returns null if grapheme segmentation is required. */
-function truncateStandaloneFast(
+function isStandaloneOrBreakAt(text: string, pos: number, len: number): boolean {
+	if (pos >= len) return true;
+	const code = text.charCodeAt(pos);
+	if (code === 0x09) return true;
+	if (code === 0x1b) return ansiCodeLength(text, pos) > 0;
+	return isStandaloneGraphemeUnit(code);
+}
+
+/**
+ * Single-pass truncate handling printable ASCII, tabs, standalone BMP units, ANSI escapes,
+ * and isolated complex grapheme stretches (emoji/combining marks) without throwing away
+ * prior work or allocating per-character segment arrays.
+ */
+function truncateUnifiedFast(
 	text: string,
 	maxWidth: number,
 	targetWidth: number,
 	ellipsis: string,
 	ellipsisWidth: number,
 	pad: boolean,
-): string | null {
+): string {
 	const len = text.length;
 	let visibleSoFar = 0;
 	let keptWidth = 0;
@@ -1508,24 +1954,12 @@ function truncateStandaloneFast(
 
 	while (i < len) {
 		const code = text.charCodeAt(i);
-		if (code >= 0x20 && code <= 0x7e) {
-			visibleSoFar += 1;
-			if (keep) {
-				if (keptWidth + 1 <= targetWidth) {
-					keptWidth += 1;
-					cutIndex = i + 1;
-				} else {
-					keep = false;
-				}
-			}
-			if (visibleSoFar > maxWidth) {
-				return finalizeTruncatedResult(text.slice(0, cutIndex), keptWidth, ellipsis, ellipsisWidth, maxWidth, pad);
-			}
-			i++;
-		} else if (code === 0x1b) {
+		if (code === 0x1b) {
 			const ansiLen = ansiCodeLength(text, i);
-			if (ansiLen === 0) return null;
-			i += ansiLen;
+			if (ansiLen > 0) {
+				i += ansiLen;
+				continue;
+			}
 		} else if (code === 0x09) {
 			visibleSoFar += 3;
 			if (keep) {
@@ -1540,7 +1974,37 @@ function truncateStandaloneFast(
 				return finalizeTruncatedResult(text.slice(0, cutIndex), keptWidth, ellipsis, ellipsisWidth, maxWidth, pad);
 			}
 			i++;
-		} else if (isStandaloneGraphemeUnit(code)) {
+			continue;
+		} else if (code >= 0x20 && code <= 0x7e) {
+			const nextIdx = i + 1;
+			if (
+				nextIdx >= len ||
+				(text.charCodeAt(nextIdx) >= 0x20 && text.charCodeAt(nextIdx) <= 0x7e) ||
+				isStandaloneOrBreakOrEmojiAt(text, nextIdx, len)
+			) {
+				visibleSoFar += 1;
+				if (keep) {
+					if (keptWidth + 1 <= targetWidth) {
+						keptWidth += 1;
+						cutIndex = nextIdx;
+					} else {
+						keep = false;
+					}
+				}
+				if (visibleSoFar > maxWidth) {
+					return finalizeTruncatedResult(
+						text.slice(0, cutIndex),
+						keptWidth,
+						ellipsis,
+						ellipsisWidth,
+						maxWidth,
+						pad,
+					);
+				}
+				i = nextIdx;
+				continue;
+			}
+		} else if (isStandaloneGraphemeUnit(code) && isStandaloneOrBreakOrEmojiAt(text, i + 1, len)) {
 			const w = getSingleUnitWidth(code);
 			visibleSoFar += w;
 			if (keep) {
@@ -1555,9 +2019,57 @@ function truncateStandaloneFast(
 				return finalizeTruncatedResult(text.slice(0, cutIndex), keptWidth, ellipsis, ellipsisWidth, maxWidth, pad);
 			}
 			i++;
-		} else {
-			return null;
+			continue;
+		} else if (isStandaloneEmojiPairAt(text, i, len) && isStandaloneOrBreakOrEmojiAt(text, i + 2, len)) {
+			const w = getSurrogatePairWidth(text, i);
+			visibleSoFar += w;
+			if (keep) {
+				if (keptWidth + w <= targetWidth) {
+					keptWidth += w;
+					cutIndex = i + 2;
+				} else {
+					keep = false;
+				}
+			}
+			if (visibleSoFar > maxWidth) {
+				return finalizeTruncatedResult(text.slice(0, cutIndex), keptWidth, ellipsis, ellipsisWidth, maxWidth, pad);
+			}
+			i += 2;
+			continue;
 		}
+
+		// Complex grapheme stretch (surrogate pair, combining mark, ZWJ, bare ESC, etc.):
+		// span until a break (EOF, tab, valid ANSI) or a standalone unit whose neighbours are also standalone.
+		const complexStart = i;
+		let j = i + 1;
+		let prevStandalone = isStandaloneGraphemeUnit(code);
+		while (j < len) {
+			const cj = text.charCodeAt(j);
+			if (cj === 0x09 || (cj === 0x1b && ansiCodeLength(text, j) > 0)) {
+				break;
+			}
+			const currStandalone = isStandaloneGraphemeUnit(cj);
+			if (currStandalone && prevStandalone && isStandaloneOrBreakAt(text, j + 1, len)) {
+				break;
+			}
+			prevStandalone = currStandalone;
+			j++;
+		}
+
+		for (const seg of graphemeSegmenter.segment(text.slice(complexStart, j))) {
+			const w = graphemeWidth(seg.segment);
+			if (keep && keptWidth + w <= targetWidth) {
+				keptWidth += w;
+				cutIndex = complexStart + seg.index + seg.segment.length;
+			} else {
+				keep = false;
+			}
+			visibleSoFar += w;
+			if (visibleSoFar > maxWidth) {
+				return finalizeTruncatedResult(text.slice(0, cutIndex), keptWidth, ellipsis, ellipsisWidth, maxWidth, pad);
+			}
+		}
+		i = j;
 	}
 
 	return pad ? text + " ".repeat(Math.max(0, maxWidth - visibleSoFar)) : text;
@@ -1618,6 +2130,16 @@ function sliceStandaloneFast(
 			currentCol += w;
 			i++;
 			if (currentCol >= endCol) break;
+		} else if (isStandaloneEmojiPairAt(line, i, len) && isStandaloneOrBreakOrEmojiAt(line, i + 2, len)) {
+			const w = getSurrogatePairWidth(line, i);
+			if (currentCol >= startCol && currentCol < endCol && (!strict || currentCol + w <= endCol)) {
+				if (sliceStart === -1) sliceStart = i;
+				sliceEnd = i + 2;
+				resultWidth += w;
+			}
+			currentCol += w;
+			i += 2;
+			if (currentCol >= endCol) break;
 		} else {
 			return null;
 		}
@@ -1626,11 +2148,8 @@ function sliceStandaloneFast(
 	// Only verify the remaining characters up to any combining-mark boundary: if we broke early
 	// right before a combining mark/ZWJ/variation selector on the last sliced unit, fall back
 	// to full grapheme segmentation so multi-codepoint clusters are never split.
-	if (i < len) {
-		const nextCode = line.charCodeAt(i);
-		if (nextCode !== 0x1b && nextCode !== 0x09 && !isStandaloneGraphemeUnit(nextCode)) {
-			return null;
-		}
+	if (i < len && !isStandaloneOrBreakOrEmojiAt(line, i, len)) {
+		return null;
 	}
 
 	if (sliceStart === -1) {
@@ -1671,142 +2190,7 @@ export function truncateToWidth(
 	}
 
 	const targetWidth = maxWidth - ellipsisWidth;
-	const fastResult = truncateStandaloneFast(text, maxWidth, targetWidth, ellipsis, ellipsisWidth, pad);
-	if (fastResult !== null) {
-		return fastResult;
-	}
-
-	let result = "";
-	let pendingAnsi = "";
-	let visibleSoFar = 0;
-	let keptWidth = 0;
-	let keepContiguousPrefix = true;
-	let overflowed = false;
-	let exhaustedInput = false;
-	const hasAnsi = text.includes("\x1b");
-	const hasTabs = text.includes("\t");
-
-	if (!hasAnsi && !hasTabs) {
-		for (const segment of graphemesOf(text)) {
-			const width = graphemeWidth(segment);
-			if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
-				result += segment;
-				keptWidth += width;
-			} else {
-				keepContiguousPrefix = false;
-			}
-			visibleSoFar += width;
-			if (visibleSoFar > maxWidth) {
-				overflowed = true;
-				break;
-			}
-		}
-		exhaustedInput = !overflowed;
-	} else {
-		let i = 0;
-		const len = text.length;
-		while (i < len) {
-			const code = text.charCodeAt(i);
-			if (code === 0x1b) {
-				const ansiLen = ansiCodeLength(text, i);
-				if (ansiLen > 0) {
-					if (keepContiguousPrefix) {
-						pendingAnsi += text.slice(i, i + ansiLen);
-					}
-					i += ansiLen;
-					continue;
-				}
-			}
-
-			if (code === 0x09) {
-				if (keepContiguousPrefix && keptWidth + 3 <= targetWidth) {
-					if (pendingAnsi) {
-						result += pendingAnsi;
-						pendingAnsi = "";
-					}
-					result += "\t";
-					keptWidth += 3;
-				} else {
-					keepContiguousPrefix = false;
-					pendingAnsi = "";
-				}
-				visibleSoFar += 3;
-				if (visibleSoFar > maxWidth) {
-					overflowed = true;
-					break;
-				}
-				i++;
-				continue;
-			}
-
-			const end = findNextAnsiOrTab(text, i);
-
-			if (isPrintableAsciiRange(text, i, end)) {
-				const runLen = end - i;
-				if (keepContiguousPrefix) {
-					const avail = targetWidth - keptWidth;
-					if (runLen <= avail) {
-						if (pendingAnsi) {
-							result += pendingAnsi;
-							pendingAnsi = "";
-						}
-						result += text.slice(i, end);
-						keptWidth += runLen;
-					} else {
-						if (avail > 0) {
-							if (pendingAnsi) {
-								result += pendingAnsi;
-								pendingAnsi = "";
-							}
-							result += text.slice(i, i + avail);
-							keptWidth += avail;
-						}
-						keepContiguousPrefix = false;
-						pendingAnsi = "";
-					}
-				}
-				visibleSoFar += runLen;
-				if (visibleSoFar > maxWidth) {
-					overflowed = true;
-					break;
-				}
-				i = end;
-				continue;
-			}
-
-			for (const segment of graphemesOf(text.slice(i, end))) {
-				const width = graphemeWidth(segment);
-				if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
-					if (pendingAnsi) {
-						result += pendingAnsi;
-						pendingAnsi = "";
-					}
-					result += segment;
-					keptWidth += width;
-				} else {
-					keepContiguousPrefix = false;
-					pendingAnsi = "";
-				}
-
-				visibleSoFar += width;
-				if (visibleSoFar > maxWidth) {
-					overflowed = true;
-					break;
-				}
-			}
-			if (overflowed) {
-				break;
-			}
-			i = end;
-		}
-		exhaustedInput = i >= len;
-	}
-
-	if (!overflowed && exhaustedInput) {
-		return pad ? text + " ".repeat(Math.max(0, maxWidth - visibleSoFar)) : text;
-	}
-
-	return finalizeTruncatedResult(result, keptWidth, ellipsis, ellipsisWidth, maxWidth, pad);
+	return truncateUnifiedFast(text, maxWidth, targetWidth, ellipsis, ellipsisWidth, pad);
 }
 
 /**
@@ -1925,28 +2309,29 @@ export function extractSegments(
 	pooledStyleTracker.clear();
 
 	while (i < line.length) {
-		const ansi = extractAnsiCode(line, i);
-		if (ansi) {
-			// Track all SGR codes to know styling state at afterStart
-			pooledStyleTracker.process(ansi.code);
-			// Include ANSI codes in their respective segments
-			if (currentCol < beforeEnd) {
-				pendingAnsiBefore += ansi.code;
-			} else if (
-				currentCol >= afterStart &&
-				currentCol < afterEnd &&
-				(afterStarted || ansi.code.startsWith("\x1b_"))
-			) {
-				// SGR codes are only included after "after" started (styling already prepended). Zero-width APC
-				// markers like CURSOR_MARKER are not tracked styling, so keep them at the boundary too.
-				after += ansi.code;
+		if (line.charCodeAt(i) === 0x1b) {
+			const ansiLen = ansiCodeLength(line, i);
+			if (ansiLen > 0) {
+				// Track all SGR codes to know styling state at afterStart
+				pooledStyleTracker.processSlice(line, i, ansiLen);
+				// Include ANSI codes in their respective segments
+				if (currentCol < beforeEnd) {
+					pendingAnsiBefore += line.slice(i, i + ansiLen);
+				} else if (
+					currentCol >= afterStart &&
+					currentCol < afterEnd &&
+					(afterStarted || line.charCodeAt(i + 1) === 0x5f)
+				) {
+					// SGR codes are only included after "after" started (styling already prepended). Zero-width APC
+					// markers like CURSOR_MARKER are not tracked styling, so keep them at the boundary too.
+					after += line.slice(i, i + ansiLen);
+				}
+				i += ansiLen;
+				continue;
 			}
-			i += ansi.length;
-			continue;
 		}
 
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
+		const textEnd = findNextAnsiStart(line, i + 1);
 
 		for (const segment of graphemesOf(line.slice(i, textEnd))) {
 			const w = graphemeWidth(segment);

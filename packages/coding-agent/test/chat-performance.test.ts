@@ -1,21 +1,34 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AssistantMessage, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { Text, type TUI } from "@earendil-works/pi-tui";
+import { type AssistantMessage, fauxAssistantMessage, parseStreamingJson } from "@earendil-works/pi-ai";
+import {
+	fuzzyFilter,
+	fuzzyMatch,
+	sliceByColumn,
+	Text,
+	type TUI,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats.ts";
 import { computeFileLists, createFileOps, extractFileOpsFromMessage } from "../src/core/compaction/utils.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
-import { SessionManager } from "../src/core/session-manager.ts";
+import { getColdAssistantHasText, SessionManager } from "../src/core/session-manager.ts";
+import { generateDiffString } from "../src/core/tools/edit-diff.ts";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { FooterComponent } from "../src/modes/interactive/components/footer.ts";
 import { createMermaidMarkdownTransformer } from "../src/modes/interactive/components/mermaid.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
+import { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { validateThemeJson } from "../src/modes/interactive/theme/theme-validator.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { parseFrontmatter, parseFrontmatterOnly } from "../src/utils/frontmatter.ts";
 import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
 import { createHarness } from "./suite/harness.ts";
 
@@ -560,5 +573,248 @@ describe("chat performance optimizations", () => {
 		const transform = createMermaidMarkdownTransformer({ getMode: () => "streaming" });
 		const plain = "## Heading\n\nSome prose with `code` and **bold**.\n";
 		expect(transform(plain, { messageType: "assistant", isStreaming: true, availableWidth: 100 })).toBe(plain);
+	});
+
+	it("parseFrontmatterOnly handles scalars, block scalars, nested maps, semver, and integers identically to full YAML", () => {
+		const doc = [
+			"---",
+			"name: officecli",
+			"description: >-",
+			"  First line of folded description",
+			"  second line.",
+			"disable-model-invocation: true",
+			"metadata:",
+			"  version: 4.3.1",
+			"  tool_count: 207",
+			'  quoted: "42"',
+			"---",
+			"# Body content",
+		].join("\n");
+		const fastOnly = parseFrontmatterOnly<Record<string, unknown>>(doc);
+		const full = parseFrontmatter<Record<string, unknown>>(doc);
+		expect(fastOnly).toEqual({
+			name: "officecli",
+			description: "First line of folded description second line.",
+			"disable-model-invocation": true,
+			metadata: { version: "4.3.1", tool_count: 207, quoted: "42" },
+		});
+		expect(full.frontmatter).toEqual(fastOnly);
+		expect(full.body).toBe("# Body content");
+
+		// Complex YAML (inline flow array) falls back cleanly to full YAML parser.
+		const complex = "---\nname: demo\ntags: [a, b]\n---\nbody";
+		expect(parseFrontmatterOnly<Record<string, unknown>>(complex)).toEqual({ name: "demo", tags: ["a", "b"] });
+	});
+
+	it("SessionManager keeps small pre-compaction assistants cold, tracks O(1) sessionName, and lists assistant tails accurately", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-phase4-session-"));
+		try {
+			const sm = SessionManager.create(tempDir, tempDir);
+			sm.appendMessage({ role: "user", content: "initial request", timestamp: 1000 });
+			// Push file over STREAM_DEHYDRATE_MIN_FILE_BYTES (256 KiB)
+			sm.appendCustomEntry("pad", { blob: "P".repeat(280 * 1024) });
+			const toolOnlyAsstId = sm.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "Thinking about tool call..." },
+					{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts", text: "nested" } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-5",
+				usage: {
+					input: 10,
+					output: 5,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 15,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 2000,
+				responseId: "resp_1",
+				durationMs: 420,
+			} as AssistantMessage);
+			const withTextAsstId = sm.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "Internal note" },
+					{ type: "text", text: 'Visible answer with "quotes" and\nnewline' },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-5",
+				usage: {
+					input: 20,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 30,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 3000,
+				responseId: "resp_2",
+				responseModel: "claude-opus-5",
+				rawStopReason: "end_turn",
+				durationMs: 850,
+			} as AssistantMessage);
+			const keptId = sm.appendMessage({ role: "user", content: "kept turn", timestamp: 4000 });
+			sm.appendCompaction("Compacted summary", keptId, 50_000);
+
+			// O(1) cached session name updates across set, clear, and reopen.
+			expect(sm.getSessionName()).toBeUndefined();
+			sm.appendSessionInfo("  Phase 4 Session  ");
+			expect(sm.getSessionName()).toBe("Phase 4 Session");
+			sm.appendSessionInfo("   ");
+			expect(sm.getSessionName()).toBeUndefined();
+			sm.appendSessionInfo("Final Title");
+			expect(sm.getSessionName()).toBe("Final Title");
+
+			const reopened = SessionManager.open(sm.getSessionFile()!, tempDir);
+			expect(reopened.getSessionName()).toBe("Final Title");
+			expect(reopened.getEntries().length).toBe(sm.getEntries().length);
+
+			const coldToolAsst = reopened.getEntry(toolOnlyAsstId);
+			const coldTextAsst = reopened.getEntry(withTextAsstId);
+			expect(coldToolAsst?.type).toBe("message");
+			expect(coldTextAsst?.type).toBe("message");
+			if (coldToolAsst?.type === "message" && coldTextAsst?.type === "message") {
+				expect(getColdAssistantHasText(coldToolAsst.message)).toBe(false);
+				expect(getColdAssistantHasText(coldTextAsst.message)).toBe(true);
+				// TreeSelector filters using getColdAssistantHasText without throwing or altering visibility.
+				const selector = new TreeSelectorComponent(
+					reopened.getTree(),
+					reopened.getLeafId(),
+					40,
+					() => {},
+					() => {},
+					() => {},
+				);
+				const rendered = stripAnsi(selector.render(100).join("\n"));
+				expect(rendered).toContain("Visible answer");
+				// Mutating content invalidates cached cold hasText metadata.
+				(coldToolAsst.message as { content: unknown }).content = [{ type: "text", text: "now has text" }];
+				expect(getColdAssistantHasText(coldToolAsst.message)).toBeUndefined();
+			}
+
+			// Pooled async buildSessionInfo fast-extracts assistant tails with responseId/durationMs.
+			const listed = await SessionManager.list(tempDir, tempDir);
+			expect(listed).toHaveLength(1);
+			expect(listed[0].name).toBe("Final Title");
+			expect(listed[0].messageCount).toBe(4);
+			expect(listed[0].firstMessage).toBe("initial request");
+			expect(listed[0].modified.getTime()).toBe(4000);
+			expect(listed[0].allMessagesText).toContain('Visible answer with "quotes" and\nnewline');
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("handles phase-5 streaming JSON repair, theme validation, incremental highlighting, fuzzy, Unicode TUI, and fast Myers diff", () => {
+		// 1. Streaming JSON suffix-close fast path & repair edge cases (E21).
+		const fullJson = JSON.stringify({
+			path: "src/app.ts",
+			nested: [1, true, null, 'line1\nline2\t"quoted"\\end'],
+			count: 42,
+		});
+		for (let i = 1; i <= fullJson.length; i++) {
+			const parsed = parseStreamingJson(fullJson.slice(0, i));
+			expect(typeof parsed).toBe("object");
+			expect(parsed).not.toBeNull();
+		}
+		expect(parseStreamingJson(fullJson)).toEqual(JSON.parse(fullJson));
+		expect(parseStreamingJson('{"a": 1, "b": "unterminated\\')).toEqual({ a: 1, b: "unterminated" });
+		expect(parseStreamingJson('{"a": [1, 2, ')).toEqual({ a: [1, 2] });
+
+		// 2. Zero-dep theme validator (E16).
+		expect(() => validateThemeJson("null", null)).toThrow(/expected object/);
+		expect(() => validateThemeJson("broken", { name: "broken", colors: {} })).toThrow(
+			/Missing required color tokens/,
+		);
+		expect(() => validateThemeJson("empty", { name: "", colors: {} })).toThrow(/Invalid theme/);
+
+		// 3. Incremental highlight() matches full fresh highlight across JS/TS/JSX/Python/Rust (E22).
+		const theme = {
+			keyword: (s: string) => `<kw>${s}</kw>`,
+			string: (s: string) => `<str>${s}</str>`,
+			comment: (s: string) => `<cmt>${s}</cmt>`,
+			number: (s: string) => `<num>${s}</num>`,
+			function: (s: string) => `<fn>${s}</fn>`,
+		};
+		const interp = `${"$"}{sum([1, 2])}`;
+		const samples: Array<[string, string]> = [
+			[
+				"typescript",
+				[
+					"/* header */",
+					"export interface Item { id: number; name: string; }",
+					"export function sum(xs: readonly number[]): number {",
+					"  return xs.reduce((a, b) => a + b, 0);",
+					"}",
+					`const tpl = \`line1\nline2 ${interp}\`;`,
+				].join("\n"),
+			],
+			["javascript", ['"use strict";', "function App() {", '  return <div className="x">ok</div>;', "}"].join("\n")],
+			[
+				"python",
+				[
+					"import os",
+					"",
+					"def alpha(x: int) -> int:",
+					"    return x + 1",
+					"",
+					"def beta(y: int) -> int:",
+					"    return alpha(y) * 2",
+				].join("\n"),
+			],
+			[
+				"rust",
+				[
+					"pub fn add(a: i32, b: i32) -> i32 {",
+					"    a + b",
+					"}",
+					"pub fn mul(a: i32, b: i32) -> i32 {",
+					"    a * b",
+					"}",
+				].join("\n"),
+			],
+		];
+		for (const [language, code] of samples) {
+			// Stream incrementally, then compare final output against one-shot highlight of fresh copy.
+			for (let cut = 12; cut < code.length; cut += 17) {
+				syntaxHighlight.highlight(code.slice(0, cut), { language, theme });
+			}
+			const streamed = syntaxHighlight.highlight(code, { language, theme });
+			const fresh = syntaxHighlight.highlight(`${code}\n`, { language, theme }).slice(0, -1);
+			expect(streamed).toBe(fresh);
+		}
+
+		// 4. Plane-1 emoji, CJK, and OSC 8 fast paths in TUI utils (E23).
+		const mixed = "\x1b]8;;https://example.com\x07日本語 🚀 café\x1b]8;;\x07 end";
+		expect(visibleWidth(mixed)).toBe(18);
+		expect(sliceByColumn(mixed, 0, 10, true)).toContain("🚀");
+		expect(truncateToWidth(mixed, 12)).toContain("...");
+		expect(wrapTextWithAnsi(mixed, 10).length).toBeGreaterThan(1);
+
+		// 5. fuzzyFilter & fuzzyMatch Unicode case-folding safety (U+0130 'İ', U+212A 'K'), alnum swap, and start-at-0 scoring (E24).
+		expect(fuzzyMatch("if", "İİİf").matches).toBe(true);
+		expect(fuzzyMatch("kf", "Kf").matches).toBe(true);
+		expect(fuzzyMatch("foo", "foo/xfooy").score).toBeLessThan(fuzzyMatch("foo", "xfooy/foo").score);
+		const filtered = fuzzyFilter(["alpha_123", "123_alpha", "beta_999"], "alpha123", (s) => s);
+		expect(filtered).toEqual(["alpha_123", "123_alpha"]);
+
+		// 6. Fast Myers generateDiffString exact output on localized, multi-hunk, and >256-line fallback edits (E24).
+		const diff1 = generateDiffString("a\nb\nc\nd\ne\n", "a\nB\nc\nd\ne\nf\n", 1);
+		expect(diff1.firstChangedLine).toBe(2);
+		expect(diff1.diff).toContain("-2 b");
+		expect(diff1.diff).toContain("+2 B");
+		expect(diff1.diff).toContain("+6 f");
+		const bigOld = Array.from({ length: 300 }, (_, i) => `old_${i}`).join("\n");
+		const bigNew = Array.from({ length: 300 }, (_, i) => `new_${i}`).join("\n");
+		const diffBig = generateDiffString(bigOld, bigNew, 2);
+		expect(diffBig.firstChangedLine).toBe(1);
+		expect(diffBig.diff).toContain("-  1 old_0");
+		expect(diffBig.diff).toContain("+  1 new_0");
 	});
 });

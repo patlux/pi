@@ -2,11 +2,19 @@
  * Shared diff computation utilities for the edit and similar tools.
  */
 
-import * as Diff from "diff";
+import { createRequire } from "node:module";
+import type * as Diff from "diff";
 import { constants } from "fs";
 import { access, readFile } from "fs/promises";
 import { splitBom } from "../../utils/text.ts";
 import { resolveToCwd } from "./path-utils.ts";
+
+const require = createRequire(import.meta.url);
+let diffModule: typeof import("diff") | undefined;
+function getDiff(): typeof import("diff") {
+	diffModule ??= require("diff") as typeof import("diff");
+	return diffModule;
+}
 
 export function normalizeToLF(text: string): string {
 	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -407,10 +415,235 @@ export function applyEditsToNormalizedContent(
 
 /** Generate a standard unified patch. */
 export function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines = 4): string {
-	return Diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {
+	const diff = getDiff();
+	return diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {
 		context: contextLines,
-		headerOptions: Diff.FILE_HEADERS_ONLY,
+		headerOptions: diff.FILE_HEADERS_ONLY,
 	});
+}
+
+const FAST_MYERS_MAX_D = 256;
+
+function splitLinesPreservingNewline(text: string): string[] {
+	const len = text.length;
+	if (len === 0) return [];
+	const lines: string[] = [];
+	let pos = 0;
+	while (pos < len) {
+		const nl = text.indexOf("\n", pos);
+		if (nl === -1) {
+			lines.push(text.slice(pos));
+			break;
+		}
+		lines.push(text.slice(pos, nl + 1));
+		pos = nl + 1;
+	}
+	return lines;
+}
+
+/**
+ * Fast O(ND) Myers line diff for localized edits (D <= 256), using the exact tie-breaking,
+ * bounds pruning, and edit ordering of `jsdiff.diffLines` without per-step JS object allocation
+ * or eagerly loading the `diff` package. Returns `null` if edit distance exceeds `FAST_MYERS_MAX_D`.
+ */
+function fastMyersDiffLines(oldText: string, newText: string): Diff.ChangeObject<string>[] | null {
+	const a = splitLinesPreservingNewline(oldText);
+	const b = splitLinesPreservingNewline(newText);
+	const n = a.length;
+	const m = b.length;
+
+	const parts: Diff.ChangeObject<string>[] = [];
+	const pushPart = (added: boolean, removed: boolean, lines: string[], start: number, end: number): void => {
+		if (end <= start) return;
+		const value = end === start + 1 ? lines[start]! : lines.slice(start, end).join("");
+		const prev = parts.length > 0 ? parts[parts.length - 1]! : undefined;
+		if (prev && prev.added === added && prev.removed === removed) {
+			prev.value += value;
+			prev.count = (prev.count ?? 0) + (end - start);
+		} else {
+			parts.push({ value, count: end - start, added, removed });
+		}
+	};
+
+	// Seed editLength = 0 (common prefix snake).
+	let prefix = 0;
+	while (prefix < n && prefix < m && a[prefix] === b[prefix]) {
+		prefix++;
+	}
+	if (prefix >= n && prefix >= m) {
+		if (prefix > 0) pushPart(false, false, b, 0, prefix);
+		return parts;
+	}
+	if (prefix >= n) {
+		if (prefix > 0) pushPart(false, false, b, 0, prefix);
+		pushPart(true, false, b, prefix, m);
+		return parts;
+	}
+	if (prefix >= m) {
+		if (prefix > 0) pushPart(false, false, b, 0, prefix);
+		pushPart(false, true, a, prefix, n);
+		return parts;
+	}
+
+	const maxD = Math.min(FAST_MYERS_MAX_D, n + m);
+	const UNSET = -2;
+	// v stores 0-based count of consumed old tokens (jsdiff's oldPos + 1), or UNSET when absent.
+	const offset = maxD + 1;
+	const v = new Int32Array(2 * maxD + 3);
+	v.fill(UNSET);
+	v[offset] = prefix;
+
+	// Track per-step choice (0 = remove from k-1, 1 = add from k+1) and resulting x for exact backtracking.
+	const traceX: Int32Array[] = [new Int32Array([prefix])];
+	const traceOp: Uint8Array[] = [new Uint8Array(1)];
+	const traceLo: number[] = [0];
+
+	let minDiag = -maxD;
+	let maxDiag = maxD;
+	let foundD = -1;
+	let foundK = 0;
+
+	for (let d = 1; d <= maxD; d++) {
+		const lo = Math.max(minDiag, -d);
+		const hi = Math.min(maxDiag, d);
+		if (lo > hi) break;
+		// Snapshots cover [lo..hi] at step 2; store densely at index (k - lo) >> 1.
+		const count = ((hi - lo) >> 1) + 1;
+		const snapX = new Int32Array(count);
+		snapX.fill(UNSET);
+		const snapOp = new Uint8Array(count);
+		let nextMinDiag = minDiag;
+		let nextMaxDiag = maxDiag;
+
+		// Read previous diagonals before overwriting: parity of k alternates with d, so v[offset+k]
+		// never collides with v[offset+k-1] or v[offset+k+1] within the same d!
+		for (let k = lo; k <= hi; k += 2) {
+			const remX = v[offset + k - 1]!;
+			const addX = v[offset + k + 1]!;
+			const canRemove = remX !== UNSET && remX < n;
+			// After adding into new on diagonal k from k+1, newPos (0-based) = addX - 1 - k.
+			const addNewPos = addX - 1 - k;
+			const canAdd = addX !== UNSET && addNewPos >= 0 && addNewPos < m;
+
+			if (!canAdd && !canRemove) {
+				v[offset + k] = UNSET;
+				continue;
+			}
+
+			let x: number;
+			let isAdd: number;
+			if (!canRemove || (canAdd && remX < addX)) {
+				x = addX;
+				isAdd = 1;
+			} else {
+				x = remX + 1;
+				isAdd = 0;
+			}
+
+			let y = x - k;
+			while (x < n && y < m && a[x] === b[y]) {
+				x++;
+				y++;
+			}
+
+			v[offset + k] = x;
+			const slot = (k - lo) >> 1;
+			snapX[slot] = x;
+			snapOp[slot] = isAdd;
+
+			if (x >= n && y >= m) {
+				foundD = d;
+				foundK = k;
+				break;
+			}
+			if (x >= n) {
+				nextMaxDiag = Math.min(nextMaxDiag, k - 1);
+			}
+			if (y >= m) {
+				nextMinDiag = Math.max(nextMinDiag, k + 1);
+			}
+		}
+
+		// Clear consumed diagonals from d-1 that lie outside [lo-1..hi+1] isn't needed since we clear
+		// stale diagonals below if pruned; actually clear previous parity entries to match jsdiff pruning.
+		for (let k = Math.max(minDiag, -(d - 1)); k <= Math.min(maxDiag, d - 1); k += 2) {
+			v[offset + k] = UNSET;
+		}
+		minDiag = nextMinDiag;
+		maxDiag = nextMaxDiag;
+
+		traceX.push(snapX);
+		traceOp.push(snapOp);
+		traceLo.push(lo);
+
+		if (foundD !== -1) break;
+	}
+
+	if (foundD === -1) {
+		return null;
+	}
+
+	// Backtrack in exact reverse order: 0 = equal, 1 = delete (old), 2 = insert (new).
+	const opsType: number[] = [];
+	const opsIdx: number[] = [];
+	let x = n;
+	let y = m;
+	let k = foundK;
+	for (let d = foundD; d > 0; d--) {
+		const lo = traceLo[d]!;
+		const isAdd = traceOp[d]![(k - lo) >> 1]!;
+		const prevK = isAdd ? k + 1 : k - 1;
+		const prevLo = traceLo[d - 1]!;
+		const prevX = traceX[d - 1]![(prevK - prevLo) >> 1]!;
+		const prevY = prevX - prevK;
+		const editEndX = isAdd ? prevX : prevX + 1;
+		const editEndY = isAdd ? prevY + 1 : prevY;
+
+		while (x > editEndX && y > editEndY) {
+			x--;
+			y--;
+			opsType.push(0);
+			opsIdx.push(y);
+		}
+		if (isAdd) {
+			y--;
+			opsType.push(2);
+			opsIdx.push(y);
+		} else {
+			x--;
+			opsType.push(1);
+			opsIdx.push(x);
+		}
+		k = prevK;
+	}
+	while (x > 0 && y > 0) {
+		x--;
+		y--;
+		opsType.push(0);
+		opsIdx.push(y);
+	}
+
+	// Emit forward in exact jsdiff component order (merging adjacent equal-type operations).
+	let idx = opsType.length - 1;
+	while (idx >= 0) {
+		const op = opsType[idx]!;
+		const start = opsIdx[idx]!;
+		let end = start + 1;
+		idx--;
+		while (idx >= 0 && opsType[idx] === op) {
+			end = opsIdx[idx]! + 1;
+			idx--;
+		}
+		if (op === 0) {
+			pushPart(false, false, b, start, end);
+		} else if (op === 1) {
+			pushPart(false, true, a, start, end);
+		} else {
+			pushPart(true, false, b, start, end);
+		}
+	}
+
+	return parts;
 }
 
 /**
@@ -422,14 +655,80 @@ export function generateDiffString(
 	newContent: string,
 	contextLines = 4,
 ): { diff: string; firstChangedLine: number | undefined } {
+	if (oldContent === newContent) {
+		return { diff: "", firstChangedLine: undefined };
+	}
+
 	const lineNumWidth = String(Math.max(countLines(oldContent), countLines(newContent))).length;
-	const { output, firstChangedLine } = formatDisplayDiff(
-		Diff.diffLines(oldContent, newContent),
-		1,
-		1,
-		lineNumWidth,
-		contextLines,
-	);
+
+	// Trim long identical leading/trailing line runs before diffing, keeping a generous margin
+	// of unchanged lines (> contextLines) on each side so formatDisplayDiff emits identical
+	// context lines, line numbers, and `...` skip markers.
+	const marginLines = Math.max(contextLines + 1, DIFF_WINDOW_MARGIN_LINES);
+	const oldLen = oldContent.length;
+	const newLen = newContent.length;
+	const minLen = Math.min(oldLen, newLen);
+
+	let commonPrefix = 0;
+	while (commonPrefix < minLen && oldContent.charCodeAt(commonPrefix) === newContent.charCodeAt(commonPrefix)) {
+		commonPrefix++;
+	}
+
+	let prefixCut = commonPrefix === 0 ? 0 : oldContent.lastIndexOf("\n", commonPrefix - 1) + 1;
+	let prefixTrimmedLines = 0;
+	if (prefixCut > 0) {
+		let keepStart = prefixCut;
+		for (let m = 0; m < marginLines && keepStart > 0; m++) {
+			keepStart = lineStartBefore(oldContent, keepStart - 1);
+		}
+		if (keepStart > 0) {
+			prefixTrimmedLines = countLineFeeds(oldContent, 0, keepStart);
+			prefixCut = keepStart;
+		} else {
+			prefixCut = 0;
+		}
+	}
+
+	const remOld = oldLen - prefixCut;
+	const remNew = newLen - prefixCut;
+	const maxSuffix = Math.min(remOld, remNew);
+	let commonSuffix = 0;
+	while (
+		commonSuffix < maxSuffix &&
+		oldContent.charCodeAt(oldLen - 1 - commonSuffix) === newContent.charCodeAt(newLen - 1 - commonSuffix)
+	) {
+		commonSuffix++;
+	}
+
+	let oldSliceEnd = oldLen;
+	let newSliceEnd = newLen;
+	if (commonSuffix > 0) {
+		const rawOldSuffixStart = oldLen - commonSuffix;
+		const nlAfter = oldContent.indexOf("\n", rawOldSuffixStart);
+		if (nlAfter !== -1 && nlAfter + 1 < oldLen) {
+			let keepEnd = nlAfter + 1;
+			for (let m = 0; m < marginLines && keepEnd < oldLen; m++) {
+				const nextNl = oldContent.indexOf("\n", keepEnd);
+				if (nextNl === -1) {
+					keepEnd = oldLen;
+					break;
+				}
+				keepEnd = nextNl + 1;
+			}
+			if (keepEnd < oldLen) {
+				const trimmedSuffixBytes = oldLen - keepEnd;
+				oldSliceEnd = keepEnd;
+				newSliceEnd = newLen - trimmedSuffixBytes;
+			}
+		}
+	}
+
+	const oldWindow = prefixCut === 0 && oldSliceEnd === oldLen ? oldContent : oldContent.slice(prefixCut, oldSliceEnd);
+	const newWindow = prefixCut === 0 && newSliceEnd === newLen ? newContent : newContent.slice(prefixCut, newSliceEnd);
+	const startLine = 1 + prefixTrimmedLines;
+
+	const parts = fastMyersDiffLines(oldWindow, newWindow) ?? getDiff().diffLines(oldWindow, newWindow);
+	const { output, firstChangedLine } = formatDisplayDiff(parts, startLine, startLine, lineNumWidth, contextLines);
 	return { diff: output.join("\n"), firstChangedLine };
 }
 
@@ -598,11 +897,12 @@ export function generateEditDiff(
 	const output: string[] = [];
 	const hunks: Diff.StructuredPatchHunk[] = [];
 	let firstChangedLine: number | undefined;
+	const diff = getDiff();
 	for (const window of getDiffWindows(baseContent, replacements)) {
 		const oldText = baseContent.slice(window.oldStart, window.oldEnd);
 		const newText = newContent.slice(window.newStart, window.newEnd);
 		const shown = formatDisplayDiff(
-			Diff.diffLines(oldText, newText),
+			diff.diffLines(oldText, newText),
 			window.oldLine + 1,
 			window.newLine + 1,
 			lineNumWidth,
@@ -613,14 +913,14 @@ export function generateEditDiff(
 		if (output.at(-1) === skipMarker && shown.output[0] === skipMarker) shown.output.shift();
 		// A loop, not push(...lines): spreading a replacement of many lines overflows the call stack.
 		for (const line of shown.output) output.push(line);
-		const patch = Diff.structuredPatch(path, path, oldText, newText, undefined, undefined, { context: contextLines });
+		const patch = diff.structuredPatch(path, path, oldText, newText, undefined, undefined, { context: contextLines });
 		for (const hunk of patch.hunks) {
 			hunks.push({ ...hunk, oldStart: hunk.oldStart + window.oldLine, newStart: hunk.newStart + window.newLine });
 		}
 	}
-	const patch = Diff.formatPatch(
+	const patch = diff.formatPatch(
 		{ oldFileName: path, newFileName: path, oldHeader: undefined, newHeader: undefined, hunks },
-		Diff.FILE_HEADERS_ONLY,
+		diff.FILE_HEADERS_ONLY,
 	);
 	return { diff: output.join("\n"), patch, firstChangedLine };
 }

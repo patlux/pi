@@ -121,6 +121,9 @@ export class FooterComponent implements Component {
 	private footerData: ReadonlyFooterDataProvider;
 	private sessionStats?: SessionStats;
 	private renderCache?: FooterRenderCache;
+	private cachedCwdRaw?: string;
+	private cachedCwdHome?: string;
+	private cachedCwdFormatted?: string;
 
 	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
@@ -234,8 +237,18 @@ export class FooterComponent implements Component {
 		const { usageTotals, latestCacheHitRate, contextUsage } = sessionStats;
 		const currentTheme = getGlobalTheme();
 
-		// Replace home directory with ~
-		let pwd = formatCwdForFooter(this.session.sessionManager.getCwd(), process.env.HOME || process.env.USERPROFILE);
+		// Replace home directory with ~ (memoized to skip path.resolve/relative on unchanged frames)
+		const rawCwd = this.session.sessionManager.getCwd();
+		const home = process.env.HOME || process.env.USERPROFILE;
+		let pwd: string;
+		if (rawCwd === this.cachedCwdRaw && home === this.cachedCwdHome && this.cachedCwdFormatted !== undefined) {
+			pwd = this.cachedCwdFormatted;
+		} else {
+			pwd = formatCwdForFooter(rawCwd, home);
+			this.cachedCwdRaw = rawCwd;
+			this.cachedCwdHome = home;
+			this.cachedCwdFormatted = pwd;
+		}
 
 		// Add git branch if available
 		const branch = this.footerData.getGitBranch();

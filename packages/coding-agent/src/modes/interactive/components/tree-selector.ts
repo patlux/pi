@@ -14,7 +14,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { SessionTreeNode } from "../../../core/session-manager.ts";
+import { getColdAssistantHasText, type SessionTreeNode } from "../../../core/session-manager.ts";
 import { formatReadLineRange } from "../../../core/tools/render-utils.ts";
 import { shortenHomePath } from "../../../utils/paths.ts";
 import { theme } from "../theme/theme.ts";
@@ -107,6 +107,8 @@ interface ToolCallInfo {
 	arguments: Record<string, unknown>;
 }
 
+const EMPTY_GUTTERS: GutterInfo[] = [];
+
 class TreeList implements Component {
 	private flatNodes: FlatNode[] = [];
 	private filteredNodes: FlatNode[] = [];
@@ -118,12 +120,14 @@ class TreeList implements Component {
 	private filterMode: FilterMode = "default";
 	private searchQuery = "";
 	private toolCallMap: Map<string, ToolCallInfo> = new Map();
+	private indexedAssistantIds: Set<string> = new Set();
 	private toolCallMapBuilt = false;
 	private multipleRoots = false;
 	private showLabelTimestamps = false;
 	private activePathIds: Set<string> = new Set();
-	private visibleParentMap: Map<string, string | null> = new Map();
-	private visibleChildrenMap: Map<string | null, string[]> = new Map();
+	private visibleParentIdx: Int32Array = new Int32Array(0);
+	private visibleFirstChildIdx: Int32Array = new Int32Array(0);
+	private visibleChildCount: Int32Array = new Int32Array(0);
 	private lastSelectedId: string | null = null;
 	private foldedNodes: Set<string> = new Set();
 
@@ -189,51 +193,49 @@ class TreeList implements Component {
 		}
 	}
 
+	private indexAssistantToolCalls(entry: SessionTreeNode["entry"], preserveExisting: boolean): void {
+		if (entry.type !== "message" || entry.message.role !== "assistant") return;
+		if (this.indexedAssistantIds.has(entry.id)) return;
+		this.indexedAssistantIds.add(entry.id);
+		const content = (entry.message as { content?: unknown }).content;
+		if (!Array.isArray(content)) return;
+		for (let c = 0; c < content.length; c++) {
+			const block = content[c];
+			if (typeof block === "object" && block !== null && "type" in block && block.type === "toolCall") {
+				const tc = block as { id: string; name: string; arguments: Record<string, unknown> };
+				if (!preserveExisting || !this.toolCallMap.has(tc.id)) {
+					this.toolCallMap.set(tc.id, { name: tc.name, arguments: tc.arguments });
+				}
+			}
+		}
+	}
+
 	private lookupToolCall(entry: SessionTreeNode["entry"], toolCallId: string): ToolCallInfo | undefined {
 		const cached = this.toolCallMap.get(toolCallId);
 		if (cached || this.toolCallMapBuilt) return cached;
 
-		// Fast path: check immediate ancestor chain (covers normal assistant -> toolResult adjacency in O(1)).
+		// Fast path: walk up the ancestor chain covering large parallel tool-call batches
+		// (up to 128 hops / 4 assistant turns) and cache every toolCall on each inspected assistant message
+		// so sibling toolResults resolve in O(1) without re-reading cold entries from disk.
 		let parentId: string | null = entry.parentId ?? null;
-		for (let hops = 0; hops < 8 && parentId !== null; hops++) {
+		let assistantCount = 0;
+		for (let hops = 0; hops < 128 && assistantCount < 4 && parentId !== null; hops++) {
 			const parentFlat = this.entryById.get(parentId);
 			if (!parentFlat) break;
 			const parentEntry = parentFlat.node.entry;
 			if (parentEntry.type === "message" && parentEntry.message.role === "assistant") {
-				const content = (parentEntry.message as { content?: unknown }).content;
-				if (Array.isArray(content)) {
-					for (let c = 0; c < content.length; c++) {
-						const block = content[c];
-						if (typeof block === "object" && block !== null && "type" in block && block.type === "toolCall") {
-							const tc = block as { id: string; name: string; arguments: Record<string, unknown> };
-							if (tc.id === toolCallId) {
-								const info: ToolCallInfo = { name: tc.name, arguments: tc.arguments };
-								this.toolCallMap.set(tc.id, info);
-								return info;
-							}
-						}
-					}
-				}
+				assistantCount++;
+				this.indexAssistantToolCalls(parentEntry, true);
+				const hit = this.toolCallMap.get(toolCallId);
+				if (hit) return hit;
 			}
 			parentId = parentEntry.parentId ?? null;
 		}
 
-		// Fallback: index all assistant tool calls once for arbitrary non-adjacent trees.
+		// Fallback: index remaining assistant tool calls once for arbitrary non-adjacent trees.
 		this.toolCallMapBuilt = true;
 		for (let i = 0; i < this.flatNodes.length; i++) {
-			const nodeEntry = this.flatNodes[i].node.entry;
-			if (nodeEntry.type === "message" && nodeEntry.message.role === "assistant") {
-				const content = (nodeEntry.message as { content?: unknown }).content;
-				if (Array.isArray(content)) {
-					for (let c = 0; c < content.length; c++) {
-						const block = content[c];
-						if (typeof block === "object" && block !== null && "type" in block && block.type === "toolCall") {
-							const tc = block as { id: string; name: string; arguments: Record<string, unknown> };
-							this.toolCallMap.set(tc.id, { name: tc.name, arguments: tc.arguments });
-						}
-					}
-				}
-			}
+			this.indexAssistantToolCalls(this.flatNodes[i].node.entry, false);
 		}
 		return this.toolCallMap.get(toolCallId);
 	}
@@ -242,132 +244,103 @@ class TreeList implements Component {
 		const result: FlatNode[] = [];
 		this.entryById.clear();
 		this.toolCallMap.clear();
+		this.indexedAssistantIds.clear();
 		this.toolCallMapBuilt = false;
 
-		// Indentation rules:
-		// - At indent 0: stay at 0 unless parent has >1 children (then +1)
-		// - At indent 1: children always go to indent 2 (visual grouping of subtree)
-		// - At indent 2+: stay flat for single-child chains, +1 only if parent branches
-
-		// Stack items: [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild]
-		type StackItem = [SessionTreeNode, number, boolean, boolean, boolean, GutterInfo[], boolean];
-		const stack: StackItem[] = [];
-
-		// Determine which subtrees contain the active leaf (to sort current branch first)
-		// Use iterative post-order traversal to avoid stack overflow
+		// Determine which subtrees contain the active leaf (to sort current branch first).
+		// Visual indent/connectors/gutters are computed once on the filtered tree in recalculateVisualStructure().
 		const containsActive = new Set<SessionTreeNode>();
 		const leafId = this.currentLeafId;
+		let hasBranching = roots.length > 1;
 		if (leafId !== null) {
-			// Build list in pre-order, then process in reverse for post-order effect
 			const allNodes: SessionTreeNode[] = [];
-			const preOrderStack: SessionTreeNode[] = [...roots];
-			let hasBranching = roots.length > 1;
+			const preOrderStack: SessionTreeNode[] = [];
+			for (let i = roots.length - 1; i >= 0; i--) {
+				preOrderStack.push(roots[i]);
+			}
 			while (preOrderStack.length > 0) {
 				const node = preOrderStack.pop()!;
 				allNodes.push(node);
 				const children = node.children;
 				if (children.length > 1) hasBranching = true;
-				// Push children in reverse so they're processed left-to-right
 				for (let i = children.length - 1; i >= 0; i--) {
 					preOrderStack.push(children[i]);
 				}
 			}
-			// Only compute containsActive post-order when the tree actually branches.
-			if (hasBranching) {
-				for (let i = allNodes.length - 1; i >= 0; i--) {
+			if (!hasBranching) {
+				// Pure linear chain: allNodes is already the exact DFS order.
+				for (let i = 0; i < allNodes.length; i++) {
 					const node = allNodes[i];
-					if (node.entry.id === leafId) {
+					const flatNode: FlatNode = {
+						node,
+						indent: 0,
+						showConnector: false,
+						isLast: false,
+						gutters: EMPTY_GUTTERS,
+						isVirtualRootChild: false,
+					};
+					result.push(flatNode);
+					this.entryById.set(node.entry.id, flatNode);
+				}
+				return result;
+			}
+			for (let i = allNodes.length - 1; i >= 0; i--) {
+				const node = allNodes[i];
+				if (node.entry.id === leafId) {
+					containsActive.add(node);
+					continue;
+				}
+				const children = node.children;
+				for (let j = 0; j < children.length; j++) {
+					if (containsActive.has(children[j])) {
 						containsActive.add(node);
-						continue;
-					}
-					for (let j = 0; j < node.children.length; j++) {
-						if (containsActive.has(node.children[j])) {
-							containsActive.add(node);
-							break;
-						}
+						break;
 					}
 				}
 			}
 		}
 
-		// Add roots in reverse order, prioritizing the one containing the active leaf
-		// If multiple roots, treat them as children of a virtual root that branches
-		const multipleRoots = roots.length > 1;
+		// Add roots in reverse order, prioritizing the one containing the active leaf.
+		const stack: SessionTreeNode[] = [];
 		const orderedRoots =
 			roots.length > 1
 				? [...roots].sort((a, b) => Number(containsActive.has(b)) - Number(containsActive.has(a)))
 				: roots;
 		for (let i = orderedRoots.length - 1; i >= 0; i--) {
-			const isLast = i === orderedRoots.length - 1;
-			stack.push([orderedRoots[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, isLast, [], multipleRoots]);
+			stack.push(orderedRoots[i]);
 		}
 
 		while (stack.length > 0) {
-			const [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild] = stack.pop()!;
-
-			const flatNode: FlatNode = { node, indent, showConnector, isLast, gutters, isVirtualRootChild };
+			const node = stack.pop()!;
+			const flatNode: FlatNode = {
+				node,
+				indent: 0,
+				showConnector: false,
+				isLast: false,
+				gutters: EMPTY_GUTTERS,
+				isVirtualRootChild: false,
+			};
 			result.push(flatNode);
 			this.entryById.set(node.entry.id, flatNode);
 
 			const children = node.children;
-			if (children.length === 0) continue;
-			const multipleChildren = children.length > 1;
+			const len = children.length;
+			if (len === 0) continue;
+			if (len === 1) {
+				stack.push(children[0]);
+				continue;
+			}
 
-			// Order children so the branch containing the active leaf comes first
-			let orderedChildren: SessionTreeNode[];
-			if (multipleChildren) {
-				const prioritized: SessionTreeNode[] = [];
-				const rest: SessionTreeNode[] = [];
-				for (let c = 0; c < children.length; c++) {
-					const child = children[c];
-					if (containsActive.has(child)) {
-						prioritized.push(child);
-					} else {
-						rest.push(child);
-					}
+			// Push non-active children first, then active-branch children on top so active branch visits first.
+			for (let c = len - 1; c >= 0; c--) {
+				if (!containsActive.has(children[c])) {
+					stack.push(children[c]);
 				}
-				orderedChildren = prioritized.length > 0 && rest.length > 0 ? [...prioritized, ...rest] : children;
-			} else {
-				orderedChildren = children;
 			}
-
-			// Calculate child indent
-			let childIndent: number;
-			if (multipleChildren) {
-				// Parent branches: children get +1
-				childIndent = indent + 1;
-			} else if (justBranched && indent > 0) {
-				// First generation after a branch: +1 for visual grouping
-				childIndent = indent + 1;
-			} else {
-				// Single-child chain: stay flat
-				childIndent = indent;
-			}
-
-			// Build gutters for children
-			// If this node showed a connector, add a gutter entry for descendants
-			// Only add gutter if connector is actually displayed (not suppressed for virtual root children)
-			const connectorDisplayed = showConnector && !isVirtualRootChild;
-			// When connector is displayed, add a gutter entry at the connector's position
-			// Connector is at position (displayIndent - 1), so gutter should be there too
-			const currentDisplayIndent = this.multipleRoots ? Math.max(0, indent - 1) : indent;
-			const connectorPosition = Math.max(0, currentDisplayIndent - 1);
-			const childGutters: GutterInfo[] = connectorDisplayed
-				? [...gutters, { position: connectorPosition, show: !isLast }]
-				: gutters;
-
-			// Add children in reverse order
-			for (let i = orderedChildren.length - 1; i >= 0; i--) {
-				const childIsLast = i === orderedChildren.length - 1;
-				stack.push([
-					orderedChildren[i],
-					childIndent,
-					multipleChildren,
-					multipleChildren,
-					childIsLast,
-					childGutters,
-					false,
-				]);
+			for (let c = len - 1; c >= 0; c--) {
+				if (containsActive.has(children[c])) {
+					stack.push(children[c]);
+				}
 			}
 		}
 
@@ -392,11 +365,14 @@ class TreeList implements Component {
 			// Always show current leaf so active position is visible
 			if (entry.type === "message" && entry.message.role === "assistant" && !isCurrentLeaf) {
 				const msg = entry.message as { stopReason?: string; content?: unknown };
-				const hasText = this.hasTextContent(msg.content);
 				const isErrorOrAborted = msg.stopReason && msg.stopReason !== "stop" && msg.stopReason !== "toolUse";
 				// Only hide if no text AND not an error/aborted message
-				if (!hasText && !isErrorOrAborted) {
-					return false;
+				if (!isErrorOrAborted) {
+					const coldHasText = getColdAssistantHasText(msg);
+					const hasText = coldHasText !== undefined ? coldHasText : this.hasTextContent(msg.content);
+					if (!hasText) {
+						return false;
+					}
 				}
 			}
 
@@ -482,91 +458,101 @@ class TreeList implements Component {
 	 */
 	private recalculateVisualStructure(): void {
 		this.filteredIndexById.clear();
-		if (this.filteredNodes.length === 0) {
-			this.visibleParentMap.clear();
-			this.visibleChildrenMap.clear();
+		const filtered = this.filteredNodes;
+		const n = filtered.length;
+		if (n === 0) {
+			this.visibleParentIdx = new Int32Array(0);
+			this.visibleFirstChildIdx = new Int32Array(0);
+			this.visibleChildCount = new Int32Array(0);
 			return;
 		}
 
-		for (let i = 0; i < this.filteredNodes.length; i++) {
-			this.filteredIndexById.set(this.filteredNodes[i].node.entry.id, i);
+		const filteredIndexById = this.filteredIndexById;
+		const entryById = this.entryById;
+		for (let i = 0; i < n; i++) {
+			filteredIndexById.set(filtered[i].node.entry.id, i);
 		}
 
-		// Find nearest visible ancestor for a node using persistent entryById and filteredIndexById.
-		const findVisibleAncestor = (nodeId: string): string | null => {
-			let currentId = this.entryById.get(nodeId)?.node.entry.parentId ?? null;
+		// Build visible tree structure in compact Int32Arrays instead of per-node Maps and string[] arrays.
+		const parentIdx = new Int32Array(n);
+		const firstChildIdx = new Int32Array(n);
+		const lastChildIdx = new Int32Array(n);
+		const nextSiblingIdx = new Int32Array(n);
+		const childCount = new Int32Array(n);
+		firstChildIdx.fill(-1);
+		lastChildIdx.fill(-1);
+		nextSiblingIdx.fill(-1);
+		const visibleRootIndices: number[] = [];
+
+		for (let i = 0; i < n; i++) {
+			let currentId = filtered[i].node.entry.parentId ?? null;
+			let ancestor = -1;
 			while (currentId !== null) {
-				if (this.filteredIndexById.has(currentId)) {
-					return currentId;
+				const found = filteredIndexById.get(currentId);
+				if (found !== undefined) {
+					ancestor = found;
+					break;
 				}
-				currentId = this.entryById.get(currentId)?.node.entry.parentId ?? null;
+				currentId = entryById.get(currentId)?.node.entry.parentId ?? null;
 			}
-			return null;
-		};
-
-		// Build visible tree structure:
-		// - visibleParent: nodeId → nearest visible ancestor (or null for roots)
-		// - visibleChildren: parentId → list of visible children (in filteredNodes order)
-		const visibleParent = new Map<string, string | null>();
-		const visibleChildren = new Map<string | null, string[]>();
-		visibleChildren.set(null, []); // root-level nodes
-
-		for (let i = 0; i < this.filteredNodes.length; i++) {
-			const nodeId = this.filteredNodes[i].node.entry.id;
-			const ancestorId = findVisibleAncestor(nodeId);
-			visibleParent.set(nodeId, ancestorId);
-
-			let children = visibleChildren.get(ancestorId);
-			if (!children) {
-				children = [];
-				visibleChildren.set(ancestorId, children);
+			parentIdx[i] = ancestor;
+			if (ancestor === -1) {
+				visibleRootIndices.push(i);
+			} else {
+				const prevLast = lastChildIdx[ancestor];
+				if (prevLast === -1) {
+					firstChildIdx[ancestor] = i;
+				} else {
+					nextSiblingIdx[prevLast] = i;
+				}
+				lastChildIdx[ancestor] = i;
+				childCount[ancestor]++;
 			}
-			children.push(nodeId);
 		}
 
 		// Update multipleRoots based on visible roots
-		const visibleRootIds = visibleChildren.get(null)!;
-		this.multipleRoots = visibleRootIds.length > 1;
+		const multipleRoots = visibleRootIndices.length > 1;
+		this.multipleRoots = multipleRoots;
 
-		// DFS over the visible tree using flattenTree() indentation semantics
-		// Stack items: [nodeId, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild]
-		type StackItem = [string, number, boolean, boolean, boolean, GutterInfo[], boolean];
-		const stack: StackItem[] = [];
+		// DFS over the visible tree using parallel primitive stacks (zero per-node tuple allocations).
+		// Flags bitmask: 1 = justBranched, 2 = showConnector, 4 = isLast, 8 = isVirtualRootChild.
+		const nodeIdxStack: number[] = [];
+		const indentStack: number[] = [];
+		const flagsStack: number[] = [];
+		const guttersStack: GutterInfo[][] = [];
+		const branchChildren: number[] = [];
 
-		// Add visible roots in reverse order (to process in forward order via stack)
-		for (let i = visibleRootIds.length - 1; i >= 0; i--) {
-			const isLast = i === visibleRootIds.length - 1;
-			stack.push([
-				visibleRootIds[i],
-				this.multipleRoots ? 1 : 0,
-				this.multipleRoots,
-				this.multipleRoots,
-				isLast,
-				[],
-				this.multipleRoots,
-			]);
+		const rootIndent = multipleRoots ? 1 : 0;
+		const rootBaseFlags = multipleRoots ? 1 | 2 | 8 : 0;
+		for (let i = visibleRootIndices.length - 1; i >= 0; i--) {
+			const isLast = i === visibleRootIndices.length - 1;
+			nodeIdxStack.push(visibleRootIndices[i]);
+			indentStack.push(rootIndent);
+			flagsStack.push(isLast ? rootBaseFlags | 4 : rootBaseFlags);
+			guttersStack.push(EMPTY_GUTTERS);
 		}
 
-		while (stack.length > 0) {
-			const [nodeId, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild] = stack.pop()!;
+		while (nodeIdxStack.length > 0) {
+			const flatIdx = nodeIdxStack.pop()!;
+			const indent = indentStack.pop()!;
+			const flags = flagsStack.pop()!;
+			const gutters = guttersStack.pop()!;
+			const justBranched = (flags & 1) !== 0;
+			const showConnector = (flags & 2) !== 0;
+			const isLast = (flags & 4) !== 0;
+			const isVirtualRootChild = (flags & 8) !== 0;
 
-			const flatIdx = this.filteredIndexById.get(nodeId);
-			if (flatIdx === undefined) continue;
-			const flatNode = this.filteredNodes[flatIdx];
-
-			// Update this node's visual properties
+			const flatNode = filtered[flatIdx];
 			flatNode.indent = indent;
 			flatNode.showConnector = showConnector;
 			flatNode.isLast = isLast;
 			flatNode.gutters = gutters;
 			flatNode.isVirtualRootChild = isVirtualRootChild;
 
-			// Get visible children of this node
-			const children = visibleChildren.get(nodeId);
-			if (!children || children.length === 0) continue;
-			const multipleChildren = children.length > 1;
+			const count = childCount[flatIdx];
+			if (count === 0) continue;
+			const multipleChildren = count > 1;
 
-			// Child indent follows flattenTree(): branch points (and first generation after a branch) shift +1
 			let childIndent: number;
 			if (multipleChildren) {
 				childIndent = indent + 1;
@@ -576,32 +562,41 @@ class TreeList implements Component {
 				childIndent = indent;
 			}
 
-			// Child gutters follow flattenTree() connector/gutter rules
 			const connectorDisplayed = showConnector && !isVirtualRootChild;
-			const currentDisplayIndent = this.multipleRoots ? Math.max(0, indent - 1) : indent;
-			const connectorPosition = Math.max(0, currentDisplayIndent - 1);
-			const childGutters: GutterInfo[] = connectorDisplayed
-				? [...gutters, { position: connectorPosition, show: !isLast }]
-				: gutters;
+			let childGutters = gutters;
+			if (connectorDisplayed) {
+				const currentDisplayIndent = multipleRoots ? Math.max(0, indent - 1) : indent;
+				const connectorPosition = Math.max(0, currentDisplayIndent - 1);
+				childGutters = [...gutters, { position: connectorPosition, show: !isLast }];
+			}
 
-			// Add children in reverse order (to process in forward order via stack)
-			for (let i = children.length - 1; i >= 0; i--) {
-				const childIsLast = i === children.length - 1;
-				stack.push([
-					children[i],
-					childIndent,
-					multipleChildren,
-					multipleChildren,
-					childIsLast,
-					childGutters,
-					false,
-				]);
+			if (!multipleChildren) {
+				// Fast single-child path (99%+ of nodes): push directly with zero temporary arrays.
+				nodeIdxStack.push(firstChildIdx[flatIdx]);
+				indentStack.push(childIndent);
+				flagsStack.push(4); // isLast = true; justBranched/showConnector/isVirtualRootChild = false
+				guttersStack.push(childGutters);
+			} else {
+				branchChildren.length = 0;
+				let child = firstChildIdx[flatIdx];
+				while (child !== -1) {
+					branchChildren.push(child);
+					child = nextSiblingIdx[child];
+				}
+				for (let i = branchChildren.length - 1; i >= 0; i--) {
+					const childIsLast = i === branchChildren.length - 1;
+					nodeIdxStack.push(branchChildren[i]);
+					indentStack.push(childIndent);
+					flagsStack.push(childIsLast ? 1 | 2 | 4 : 1 | 2);
+					guttersStack.push(childGutters);
+				}
 			}
 		}
 
-		// Store visible tree maps for ancestor/descendant lookups in navigation
-		this.visibleParentMap = visibleParent;
-		this.visibleChildrenMap = visibleChildren;
+		// Store compact visible tree arrays for O(1) ancestor/descendant lookups in navigation
+		this.visibleParentIdx = parentIdx;
+		this.visibleFirstChildIdx = firstChildIdx;
+		this.visibleChildCount = childCount;
 	}
 
 	/** Get searchable text content from a node */
@@ -1154,12 +1149,11 @@ class TreeList implements Component {
 	 * has multiple visible children).
 	 */
 	private isFoldable(entryId: string): boolean {
-		const children = this.visibleChildrenMap.get(entryId);
-		if (!children || children.length === 0) return false;
-		const parentId = this.visibleParentMap.get(entryId);
-		if (parentId === null || parentId === undefined) return true;
-		const siblings = this.visibleChildrenMap.get(parentId);
-		return siblings !== undefined && siblings.length > 1;
+		const idx = this.filteredIndexById.get(entryId);
+		if (idx === undefined || this.visibleChildCount[idx] === 0) return false;
+		const parentIdx = this.visibleParentIdx[idx];
+		if (parentIdx === -1) return true;
+		return this.visibleChildCount[parentIdx] > 1;
 	}
 
 	/**
@@ -1170,32 +1164,27 @@ class TreeList implements Component {
 	 * (always following the first child).
 	 */
 	private findBranchSegmentStart(direction: "up" | "down"): number {
-		const selectedId = this.filteredNodes[this.selectedIndex]?.node.entry.id;
-		if (!selectedId) return this.selectedIndex;
+		const n = this.filteredNodes.length;
+		if (this.selectedIndex < 0 || this.selectedIndex >= n) return this.selectedIndex;
 
-		const indexByEntryId = this.filteredIndexById;
-		let currentId: string = selectedId;
+		let cur = this.selectedIndex;
 		if (direction === "down") {
 			while (true) {
-				const children: string[] = this.visibleChildrenMap.get(currentId) ?? [];
-				if (children.length === 0) return indexByEntryId.get(currentId)!;
-				if (children.length > 1) return indexByEntryId.get(children[0])!;
-				currentId = children[0];
+				const count = this.visibleChildCount[cur];
+				if (count === 0) return cur;
+				if (count > 1) return this.visibleFirstChildIdx[cur];
+				cur = this.visibleFirstChildIdx[cur];
 			}
 		}
 
 		// direction === "up"
 		while (true) {
-			const parentId: string | null = this.visibleParentMap.get(currentId) ?? null;
-			if (parentId === null) return indexByEntryId.get(currentId)!;
-			const children = this.visibleChildrenMap.get(parentId) ?? [];
-			if (children.length > 1) {
-				const segmentStart = indexByEntryId.get(currentId)!;
-				if (segmentStart < this.selectedIndex) {
-					return segmentStart;
-				}
+			const parentIdx = this.visibleParentIdx[cur];
+			if (parentIdx === -1) return cur;
+			if (this.visibleChildCount[parentIdx] > 1 && cur < this.selectedIndex) {
+				return cur;
 			}
-			currentId = parentId;
+			cur = parentIdx;
 		}
 	}
 }
