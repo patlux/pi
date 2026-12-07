@@ -15,7 +15,6 @@ import { randomUUID } from "crypto";
 import {
 	appendFileSync,
 	closeSync,
-	createReadStream,
 	existsSync,
 	fstatSync,
 	mkdirSync,
@@ -26,7 +25,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "fs";
-import { readdir, stat } from "fs/promises";
+import { open, readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
@@ -2281,9 +2280,10 @@ async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
 	fileStats?: Stats,
+	sharedReadBuf?: Buffer,
 ): Promise<SessionInfo | null> {
 	try {
-		const stats = fileStats ?? (await stat(filePath));
+		signal?.throwIfAborted();
 		let header: SessionHeader | null = null;
 		let messageCount = 0;
 		let firstMessage = "";
@@ -2342,12 +2342,15 @@ async function buildSessionInfo(
 			return processParsedEntry(entry);
 		};
 
-		// No signal for the stream: leaving the loop early stops listening for stream errors,
-		// so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
-		// checks the signal instead, and the stream is destroyed when reading stops, closing its file.
-		const stream = createReadStream(filePath, { highWaterMark: SESSION_INFO_READ_HWM });
+		// Read via a worker-reused 512 KiB buffer instead of createReadStream so scanning hundreds
+		// of MB does not allocate thousands of non-pooled ArrayBuffers (and closes deterministically
+		// on early exit/abort, #11956).
+		const fh = await open(filePath, "r");
+		const readBuf = sharedReadBuf ?? Buffer.allocUnsafe(SESSION_INFO_READ_HWM);
+		let stats = fileStats;
 		let invalidFirstEntry = false;
 		try {
+			stats ??= await fh.stat();
 			// Streaming line state: fast-skip or tail-check giant spanning non-conversation lines without buffering MBs.
 			let spanMode: "none" | "buffer" | "skip" | "toolResult" = "none";
 			let lineChunks: Buffer[] = [];
@@ -2387,11 +2390,13 @@ async function buildSessionInfo(
 				}
 			};
 
-			for await (const rawChunk of stream) {
+			while (true) {
 				signal?.throwIfAborted();
-				const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+				const { bytesRead } = await fh.read(readBuf, 0, readBuf.length, null);
+				if (bytesRead === 0) break;
+				const chunk = bytesRead === readBuf.length ? readBuf : readBuf.subarray(0, bytesRead);
 				let pos = 0;
-				const len = chunk.length;
+				const len = bytesRead;
 				while (pos < len) {
 					const nl = chunk.indexOf(0x0a, pos);
 					if (nl === -1) {
@@ -2490,7 +2495,7 @@ async function buildSessionInfo(
 				}
 			}
 		} finally {
-			stream.destroy();
+			await fh.close().catch(() => {});
 		}
 		if (invalidFirstEntry) return null;
 		// An abort while reading the tail of the file.
@@ -2568,21 +2573,37 @@ function sortSessionInfos(sessions: SessionInfo[]): SessionInfo[] {
 	return sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 }
 
-function buildSessionInfosWithConcurrency(
+async function buildSessionInfosWithConcurrency(
 	files: SessionFileCandidate[],
 	onLoaded: (info: SessionInfo | null, index: number) => void,
 	signal?: AbortSignal,
 ): Promise<(SessionInfo | null)[]> {
-	return mapWithConcurrency(
-		files,
-		MAX_CONCURRENT_SESSION_INFO_LOADS,
-		async (file, index) => {
-			const info = await buildSessionInfo(file.path, signal, file.stats);
+	const results = new Array<SessionInfo | null>(files.length);
+	if (files.length === 0) return results;
+	let nextIndex = 0;
+	const workerCount = Math.min(MAX_CONCURRENT_SESSION_INFO_LOADS, files.length);
+	const worker = async (): Promise<void> => {
+		const readBuf = Buffer.allocUnsafe(SESSION_INFO_READ_HWM);
+		while (nextIndex < files.length) {
+			signal?.throwIfAborted();
+			const index = nextIndex++;
+			const file = files[index]!;
+			const info = await buildSessionInfo(file.path, signal, file.stats, readBuf);
 			onLoaded(info, index);
-			return info;
-		},
-		signal,
-	);
+			results[index] = info;
+		}
+	};
+	await Promise.all(Array.from({ length: workerCount }, () => worker()));
+	if (files.length >= 8) {
+		const runtime = globalThis as { Bun?: { gc?: (sync?: boolean) => void } };
+		if (runtime.Bun?.gc) {
+			const timer = setTimeout(() => {
+				runtime.Bun?.gc?.(true);
+			}, 0);
+			timer.unref?.();
+		}
+	}
+	return results;
 }
 
 async function listSessionsFromDir(
