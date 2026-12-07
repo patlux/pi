@@ -425,26 +425,34 @@ export function renderChildLines(
 	const prevParts = canComparePrev ? previous.parts : undefined;
 
 	let firstDiff = count;
-	let prefixLines = 0;
+	let wholeChildPrefixLines = 0;
+	let nestedPrefixLines = 0;
 	for (let index = 0; index < count; index++) {
 		const child = children[index]!;
 		const part = child.render(width);
 		parts[index] = part;
-		if (firstDiff === count && prevChildren && prevParts) {
+		if (firstDiff === count && previous && prevChildren && prevParts) {
 			if (index < prevChildren.length && child === prevChildren[index] && sameLines(part, prevParts[index]!)) {
-				prefixLines += part.length;
+				wholeChildPrefixLines += part.length;
 			} else {
 				firstDiff = index;
 				// Cascade incremental prefix metadata through nested Containers.
 				if (index < prevChildren.length && child === prevChildren[index]) {
 					const nestedMeta = childLinesPrefixMeta.get(part);
-					if (nestedMeta && nestedMeta.previousLinesRef === prevParts[index]) {
-						prefixLines += nestedMeta.unchangedPrefixLines;
+					if (
+						nestedMeta &&
+						nestedMeta.previousLinesRef === prevParts[index] &&
+						nestedMeta.unchangedPrefixLines <= part.length &&
+						wholeChildPrefixLines + nestedMeta.unchangedPrefixLines <= previous.lines.length
+					) {
+						nestedPrefixLines = nestedMeta.unchangedPrefixLines;
 					}
 				}
 			}
 		}
 	}
+
+	const prefixLines = wholeChildPrefixLines + nestedPrefixLines;
 
 	if (canComparePrev && firstDiff === count && previous.children.length === count) {
 		return previous;
@@ -467,11 +475,12 @@ export function renderChildLines(
 
 	// Multi-child prefix reuse: copy the unchanged prefix in one native slice instead of per-child loops.
 	let lines: string[];
-	if (canComparePrev && firstDiff > 0 && prefixLines > 0) {
+	if (canComparePrev && prefixLines > 0) {
 		lines = previous.lines.slice(0, prefixLines);
 		for (let index = firstDiff; index < count; index++) {
 			const part = parts[index]!;
-			for (let j = 0; j < part.length; j++) {
+			const start = index === firstDiff ? nestedPrefixLines : 0;
+			for (let j = start; j < part.length; j++) {
 				lines.push(part[j]!);
 			}
 		}
