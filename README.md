@@ -5,19 +5,19 @@
 
 All optimizations are verified with cryptographic SHA-256 output equivalence checks against upstream `v1.8.0` and the full upstream test suites (`packages/tui`, `packages/coding-agent`, and `test:scripts`). Every patch is kept clean and isolated so upstream can adopt any part of it directly.
 
-## Before / After (1.0x Real-Time Recordings)
+## Before / After (1.0x Real-Time PTY Captures)
 
-Both recordings below were captured directly from real PTY sessions running the published standalone `darwin-arm64` binaries (`earendil-works/pi` `v1.8.0` on the left vs. `patlux/pi` `v1.8.0-perf.1` on the right) on identical synthetic fixtures at 1.0x real time, with macOS kernel physical memory footprint (`proc_pid_rusage` `ri_phys_footprint` / `ri_lifetime_max_phys_footprint`) sampled every 20 ms.
+Both GIFs below are rendered side by side from real 1.0x PTY captures (similar to `asciinema`/`agg`, with no simulated typing or artificial delays). Each pane runs the actual `darwin-arm64` standalone binary on identical synthetic fixtures, and the memory bar and sparkline plot live macOS kernel physical memory footprint (`proc_pid_rusage` `ri_phys_footprint` / `ri_lifetime_max_phys_footprint`) sampled every 20 ms.
 
 ### Opening a 498.4 MB session (24,018 entries) + `/tree`
 
-`pi --session giant-session-500mb.jsonl`: TUI ready in **0.30 s** vs. 0.49 s (**1.6x faster**), peak memory **92 MB** vs. 1,181 MB (**12.8x lower**), steady-state memory **79 MB** vs. 598 MB (**7.6x lower**).
+`pi --session giant-session-500mb.jsonl`: TUI ready in **0.30 s** vs. 0.41 s (**1.4x faster**), peak memory **91 MB** vs. 1,091 MB (**12.0x lower**), steady-state memory **79 MB** vs. 581 MB (**7.3x lower**).
 
 ![Before and after opening a 498.4 MB Pi session and /tree side by side](docs/media/before-after-session-open.gif)
 
 ### Scanning 61 sessions (675.5 MB) in `/resume`
 
-`pi --resume --session-dir ./sessions-61` (60 synthetic sessions totaling 177.1 MB plus the 498.4 MB session): full list ready in **0.29 s** vs. 0.53 s (**1.8x faster**), peak memory **94 MB** vs. 155 MB (**1.7x lower**).
+`pi --resume --session-dir ./sessions-61` (60 synthetic sessions totaling 177.1 MB plus the 498.4 MB session): full list ready in **0.27 s** vs. 0.52 s (**1.9x faster**), peak memory **71 MB** vs. 151 MB (**2.1x lower**), steady-state memory **38 MB** vs. 42 MB.
 
 ![Before and after scanning 61 sessions totaling 675.5 MB in Pi /resume side by side](docs/media/before-after-resume.gif)
 
@@ -30,10 +30,10 @@ All recordings and benchmark tables below were measured on the same machine and 
 | Machine / CPU | Apple M4 Max (16 cores: 12 performance + 4 efficiency, `arm64`) |
 | Memory | 128 GB unified memory |
 | OS | macOS 27.0.1 (`26A434`, `darwin-arm64`) |
-| Standalone binaries | Published GitHub Release `darwin-arm64` archives (`earendil-works/pi` `v1.8.0` vs. `patlux/pi` `v1.8.0-perf.1`, SHA-256 verified) |
+| Standalone binaries | Upstream `earendil-works/pi` `v1.8.0` GitHub Release `darwin-arm64` binary (SHA-256 verified) vs. `patlux/pi` `darwin-arm64` standalone binary built from `main` via `./scripts/build-binaries.sh` |
 | Script runtimes | Node.js `v22.22.0`; Bun `1.4.5` with `MIMALLOC_PURGE_DELAY=0` |
 | Synthetic fixtures | Generated via `node bench/generate-fixtures.mjs --session-mb 500 --resume-sessions 60` (498.4 MB / 24,018-entry compacted session; 60-session / 177.1 MB `/resume` directory; 61-session / 675.5 MB recording directory adds the 498.4 MB session; zero private data) |
-| Recording setup | `86×22` PTY (`TERM=xterm-256color`, `COLORTERM=truecolor`), isolated `PI_CODING_AGENT_DIR`, `PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`, `MIMALLOC_PURGE_DELAY=0`, warmed binary and OS page cache before capture, 20 fps at 1.0x real time |
+| Recording setup | `86×22` PTY (`TERM=xterm-256color`, `COLORTERM=truecolor`), isolated `PI_CODING_AGENT_DIR` with offline dummy model config, `PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`, `MIMALLOC_PURGE_DELAY=0`, warmed binary and OS page cache before capture, rendered at 20 fps (1.0x real time) |
 | Benchmark harness | [`bench/compare.mjs`](bench/README.md), median of 3 interleaved runs per workload with SHA-256 equivalence verification |
 
 ## Benchmarks (Upstream `v1.8.0` vs. `patlux/pi`)
