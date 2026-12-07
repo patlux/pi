@@ -331,7 +331,7 @@ function generateResumeDir(dirPath, count, cwd) {
 			parentId = `info_${s}`;
 		}
 
-		// Varying session sizes (~3-10 MB each -> ~350 MB total across 60 sessions).
+		// Varying session sizes (~2-4 MB each -> ~177 MB total across 60 sessions).
 		const turns = 18 + (s % 24);
 		for (let t = 0; t < turns; t++) {
 			const ts = baseTs + (t + 1) * 1000;

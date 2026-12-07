@@ -229,7 +229,7 @@ const rows = [
 		`\`${summary.B5_tui_utils_hotpath.eqHash}\``,
 	],
 	summary.B6_tree_selector_25k && [
-		"**B6** `/tree` open + 20 nav steps (25k entries)",
+		`**B6** \`/tree\` open + 20 nav steps (${manifest.giantEntries.toLocaleString("en-US")} entries)`,
 		"CPU time",
 		`${summary.B6_tree_selector_25k.baseline.cpuMs} ms`,
 		`**${summary.B6_tree_selector_25k.candidate.cpuMs} ms**`,
