@@ -72,12 +72,14 @@ rm -rf "$INSTALL_ROOT"
 mkdir -p "$(dirname "$INSTALL_ROOT")"
 mv "$tmp_dir/extract/pi" "$INSTALL_ROOT"
 
-cat > "$BIN_DIR/pi" <<EOF
+tmp_wrapper="$BIN_DIR/.pi.tmp.$$"
+cat > "$tmp_wrapper" <<EOF
 #!/usr/bin/env sh
 export MIMALLOC_PURGE_DELAY="\${MIMALLOC_PURGE_DELAY:-0}"
 exec "$INSTALL_ROOT/pi" "\$@"
 EOF
-chmod +x "$BIN_DIR/pi"
+chmod +x "$tmp_wrapper"
+mv -f "$tmp_wrapper" "$BIN_DIR/pi"
 
 echo "Installed pi (performance fork) to $BIN_DIR/pi"
 "$BIN_DIR/pi" --version
