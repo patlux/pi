@@ -371,10 +371,6 @@ export interface ChildLines {
 	readonly children: readonly Component[];
 	readonly parts: readonly (readonly string[])[];
 	readonly lines: string[];
-	/** Leading line count guaranteed identical to `previousLinesRef` when produced incrementally. */
-	readonly unchangedPrefixLines?: number;
-	/** Previous `lines` array reference that `unchangedPrefixLines` compares against. */
-	readonly previousLinesRef?: readonly string[];
 }
 
 export interface ChildLinesPrefixMeta {
@@ -382,9 +378,16 @@ export interface ChildLinesPrefixMeta {
 	readonly previousLinesRef: readonly string[];
 }
 
+interface StoredChildLinesPrefixMeta {
+	readonly unchangedPrefixLines: number;
+	readonly previousLinesRef: WeakRef<readonly string[]>;
+}
+
 /** Tracks immutable line arrays created by `renderChildLines` and optional incremental prefix reuse metadata. */
 const immutableChildLines = new WeakSet<readonly string[]>();
-const childLinesPrefixMeta = new WeakMap<readonly string[], ChildLinesPrefixMeta>();
+// Keep `previousLinesRef` weak so successive frames cannot form a strong ephemeron chain
+// (`lines_N -> lines_{N-1} -> ... -> lines_0`) that retains old frames and makes WeakMap GC O(N^2).
+const childLinesPrefixMeta = new WeakMap<readonly string[], StoredChildLinesPrefixMeta>();
 
 /** True when `lines` was produced by `renderChildLines` and is never mutated after return. */
 export function isImmutableChildLines(lines: readonly string[]): boolean {
@@ -393,7 +396,11 @@ export function isImmutableChildLines(lines: readonly string[]): boolean {
 
 /** Returns prefix-reuse metadata for a `renderChildLines` output array, if any. */
 export function getChildLinesPrefixMeta(lines: readonly string[]): ChildLinesPrefixMeta | undefined {
-	return childLinesPrefixMeta.get(lines);
+	const stored = childLinesPrefixMeta.get(lines);
+	if (!stored) return undefined;
+	const previousLinesRef = stored.previousLinesRef.deref();
+	if (!previousLinesRef) return undefined;
+	return { unchangedPrefixLines: stored.unchangedPrefixLines, previousLinesRef };
 }
 
 function sameLines(a: readonly string[], b: readonly string[]): boolean {
@@ -441,7 +448,7 @@ export function renderChildLines(
 					const nestedMeta = childLinesPrefixMeta.get(part);
 					if (
 						nestedMeta &&
-						nestedMeta.previousLinesRef === prevParts[index] &&
+						nestedMeta.previousLinesRef.deref() === prevParts[index] &&
 						nestedMeta.unchangedPrefixLines <= part.length &&
 						wholeChildPrefixLines + nestedMeta.unchangedPrefixLines <= previous.lines.length
 					) {
@@ -461,15 +468,14 @@ export function renderChildLines(
 	// Single-child container wrapping another immutable ChildLines array: share without copying O(N) lines.
 	if (count === 1 && immutableChildLines.has(parts[0]!)) {
 		const sharedLines = parts[0] as string[];
-		const unchangedPrefixLines = canComparePrev && prefixLines > 0 ? prefixLines : undefined;
-		const previousLinesRef = unchangedPrefixLines !== undefined ? previous?.lines : undefined;
+		if (previous && previous.lines !== sharedLines) {
+			childLinesPrefixMeta.delete(previous.lines);
+		}
 		return {
 			width,
 			children: [...children],
 			parts,
 			lines: sharedLines,
-			unchangedPrefixLines,
-			previousLinesRef,
 		};
 	}
 
@@ -495,18 +501,21 @@ export function renderChildLines(
 	}
 
 	immutableChildLines.add(lines);
-	const unchangedPrefixLines = canComparePrev && prefixLines > 0 ? prefixLines : undefined;
-	const previousLinesRef = unchangedPrefixLines !== undefined ? previous?.lines : undefined;
-	if (unchangedPrefixLines !== undefined && previousLinesRef !== undefined) {
-		childLinesPrefixMeta.set(lines, { unchangedPrefixLines, previousLinesRef });
+	if (previous && previous.lines !== lines) {
+		// Drop superseded frame metadata eagerly so the WeakMap stays O(containers) between GCs.
+		childLinesPrefixMeta.delete(previous.lines);
+	}
+	if (canComparePrev && prefixLines > 0) {
+		childLinesPrefixMeta.set(lines, {
+			unchangedPrefixLines: prefixLines,
+			previousLinesRef: new WeakRef(previous.lines),
+		});
 	}
 	return {
 		width,
 		children: [...children],
 		parts,
 		lines,
-		unchangedPrefixLines,
-		previousLinesRef,
 	};
 }
 

@@ -291,6 +291,81 @@ describe("TUI chat performance", () => {
 		assert.deepStrictEqual(o3, o2Fresh.render(40));
 	});
 
+	it("renderChildLines drops superseded prefix metadata so animated widgets cannot form a WeakMap chain", async () => {
+		const container = new Container();
+		container.addChild(new Spacer(1));
+		let tick = 0;
+		container.addChild({
+			render: () => [`spinner ${tick}`],
+			invalidate: () => {},
+		});
+
+		const frame1 = container.render(80);
+		tick = 1;
+		const frame2 = container.render(80);
+		tick = 2;
+		const frame3 = container.render(80);
+
+		const meta3 = getChildLinesPrefixMeta(frame3);
+		assert.strictEqual(meta3?.unchangedPrefixLines, 1);
+		assert.strictEqual(meta3?.previousLinesRef, frame2);
+		// Superseded frame metadata must not chain back to older frames (O(N^2) WeakMap GC regression).
+		assert.strictEqual(getChildLinesPrefixMeta(frame2), undefined);
+		assert.strictEqual(getChildLinesPrefixMeta(frame1), undefined);
+
+		// Multi-frame cascading through nested containers must keep working after earlier frames are dropped.
+		const outer = new Container();
+		const inner = new Container();
+		inner.addChild(new Spacer(1));
+		let innerTick = 0;
+		inner.addChild({
+			render: () => [`inner ${innerTick}`],
+			invalidate: () => {},
+		});
+		outer.addChild(new Text("header", 0, 0));
+		outer.addChild(inner);
+
+		outer.render(80);
+		innerTick = 1;
+		const outer2 = outer.render(80);
+		innerTick = 2;
+		const outer3 = outer.render(80);
+		assert.strictEqual(getChildLinesPrefixMeta(outer3)?.unchangedPrefixLines, 2);
+		assert.strictEqual(getChildLinesPrefixMeta(outer3)?.previousLinesRef, outer2);
+		assert.strictEqual(getChildLinesPrefixMeta(outer2), undefined);
+
+		// Verify prior frames are actually collectable when a GC hook is exposed (Bun or node --expose-gc).
+		const churn = new Container();
+		churn.addChild(new Spacer(1));
+		let churnTick = 0;
+		churn.addChild({
+			render: () => [`churn ${churnTick}`],
+			invalidate: () => {},
+		});
+		const createWeakRefToFirstFrame = (): WeakRef<readonly string[]> => new WeakRef(churn.render(80));
+		const firstFrameRef = createWeakRefToFirstFrame();
+		for (let i = 1; i <= 20; i++) {
+			churnTick = i;
+			churn.render(80);
+		}
+		// ECMAScript WeakRef keeps targets alive until ClearKeptObjects runs at the end of the turn.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const bunRuntime: unknown = Reflect.get(globalThis, "Bun");
+		if (typeof bunRuntime === "object" && bunRuntime !== null) {
+			const bunGc: unknown = Reflect.get(bunRuntime, "gc");
+			if (typeof bunGc === "function") {
+				bunGc.call(bunRuntime, true);
+				assert.strictEqual(firstFrameRef.deref(), undefined);
+			}
+		} else {
+			const nodeGc: unknown = Reflect.get(globalThis, "gc");
+			if (typeof nodeGc === "function") {
+				nodeGc();
+				assert.strictEqual(firstFrameRef.deref(), undefined);
+			}
+		}
+	});
+
 	it("Markdown incremental sealed-prefix lexing matches fresh lexing across streaming edge cases", () => {
 		const docs = [
 			"Intro with [ref][1].\n\n## Middle\n\nBody text.\n\n[1]: https://example.com\n",
