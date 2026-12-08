@@ -817,4 +817,111 @@ describe("chat performance optimizations", () => {
 		expect(diffBig.diff).toContain("-  1 old_0");
 		expect(diffBig.diff).toContain("+  1 new_0");
 	});
+
+	it("dehydrates older active entries in uncompacted sessions and lets ToolExecutionComponent/AssistantMessageComponent release caches", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-uncompacted-cold-"));
+		try {
+			const sm = SessionManager.create(dir, dir);
+			const bigOldText = `OLD_${"A".repeat(12_000)}_END`;
+			const bigNewText = `NEW_${"B".repeat(12_000)}_END`;
+			const bigOutputText = `OUT_${"C".repeat(12_000)}_END`;
+			sm.appendMessage({ role: "user", content: "start long uncompacted session", timestamp: 1 });
+			sm.appendMessage(fauxAssistantMessage("running edits"));
+			const firstToolId = sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-0",
+				toolName: "custom_edit",
+				content: [{ type: "text", text: bigOutputText }],
+				details: { path: "src/app.ts", diffs: [{ path: "src/app.ts", oldText: bigOldText, newText: bigNewText }] },
+				isError: false,
+				timestamp: 2,
+			});
+			// Append >96 more entries with 0 compactions (like long uncompacted sessions).
+			for (let i = 1; i <= 100; i++) {
+				sm.appendMessage({
+					role: "toolResult",
+					toolCallId: `call-${i}`,
+					toolName: "custom_edit",
+					content: [{ type: "text", text: `ok ${i}` }],
+					details: {
+						path: `src/f${i}.ts`,
+						diffs: [{ path: `src/f${i}.ts`, oldText: "x".repeat(3000), newText: "y".repeat(3000) }],
+					},
+					isError: false,
+					timestamp: 100 + i,
+				});
+			}
+
+			// Automatic stride dehydration on live uncompacted sessions must have dehydrated older entries.
+			expect(sm.getColdEntryCount()).toBeGreaterThan(0);
+			const firstEntry = sm.getEntry(firstToolId);
+			expect(firstEntry?.type).toBe("message");
+			if (firstEntry?.type === "message" && firstEntry.message.role === "toolResult") {
+				expect(typeof Object.getOwnPropertyDescriptor(firstEntry.message, "details")?.get).toBe("function");
+				const textBlock = firstEntry.message.content[0];
+				expect(textBlock?.type === "text" && typeof Object.getOwnPropertyDescriptor(textBlock, "text")?.get).toBe(
+					"function",
+				);
+				// Lazy getters still return exact original payload on demand.
+				const details = firstEntry.message.details as { diffs: Array<{ oldText: string; newText: string }> };
+				expect(details.diffs[0]?.oldText).toBe(bigOldText);
+				expect(details.diffs[0]?.newText).toBe(bigNewText);
+				expect(textBlock?.type === "text" && textBlock.text).toBe(bigOutputText);
+
+				// ToolExecutionComponent bound directly to the persisted ToolResultMessage keeps lazy getters
+				// and transparently re-renders after evictRenderCache().
+				let resultRenderCalls = 0;
+				const row = new ToolExecutionComponent(
+					"custom_edit",
+					"call-0",
+					{ path: "src/app.ts" },
+					{},
+					{
+						renderShell: "self",
+						renderCall: () => new Text("custom_edit src/app.ts", 0, 0),
+						renderResult: (res) => {
+							resultRenderCalls++;
+							const d = res.details as { path?: string } | undefined;
+							return new Text(`diff:${d?.path ?? ""}`, 0, 0);
+						},
+					},
+					tui,
+					dir,
+				);
+				row.updateResultFromMessage(firstEntry.message);
+				const renderedBefore = row.render(80).map(stripAnsi);
+				const callsBeforeEvict = resultRenderCalls;
+				row.evictRenderCache();
+				expect(resultRenderCalls).toBe(callsBeforeEvict);
+				expect(row.render(80).map(stripAnsi)).toEqual(renderedBefore);
+				expect(resultRenderCalls).toBe(callsBeforeEvict + 1);
+			}
+
+			// Reopening the uncompacted session must keep older active entries dehydrated while
+			// keeping the newest 64 hot.
+			const sessionFile = sm.getSessionFile();
+			expect(sessionFile).toBeTruthy();
+			const reopened = SessionManager.open(sessionFile!, dir);
+			expect(reopened.getColdEntryCount()).toBeGreaterThan(0);
+			const reopenedFirst = reopened.getEntry(firstToolId);
+			expect(reopenedFirst?.type).toBe("message");
+			if (reopenedFirst?.type === "message" && reopenedFirst.message.role === "toolResult") {
+				expect(typeof Object.getOwnPropertyDescriptor(reopenedFirst.message, "details")?.get).toBe("function");
+				const details = reopenedFirst.message.details as { diffs: Array<{ oldText: string; newText: string }> };
+				expect(details.diffs[0]?.oldText).toBe(bigOldText);
+			}
+			// Explicit deep-idle dehydration shrinks the hot window further without losing data.
+			const newlyDehydrated = reopened.dehydrateOlderActiveEntries(16);
+			expect(newlyDehydrated).toBeGreaterThan(0);
+			reopened.releaseIdleCaches();
+
+			// AssistantMessageComponent.evictRenderCache() drops Markdown children and rebuilds identically on render().
+			const assistant = new AssistantMessageComponent(fauxAssistantMessage("hello **world**\n\n- item 1"));
+			const assistantBefore = assistant.render(80).map(stripAnsi);
+			assistant.evictRenderCache();
+			expect(assistant.render(80).map(stripAnsi)).toEqual(assistantBefore);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

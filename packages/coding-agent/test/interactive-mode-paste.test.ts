@@ -101,6 +101,7 @@ describe("InteractiveMode keeps collapsed paste content when it moves a draft", 
 				pushExtensionDialog: Reflect.get(InteractiveMode.prototype, "pushExtensionDialog"),
 				removeExtensionDialog: Reflect.get(InteractiveMode.prototype, "removeExtensionDialog"),
 				showTopExtensionDialog: Reflect.get(InteractiveMode.prototype, "showTopExtensionDialog"),
+				syncStatusIndicatorAnimation: Reflect.get(InteractiveMode.prototype, "syncStatusIndicatorAnimation"),
 			};
 		}
 		const showExtensionCustom = Reflect.get(InteractiveMode.prototype, "showExtensionCustom") as (

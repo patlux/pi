@@ -91,6 +91,7 @@ type ReloadCommandContext = {
 	showStatus: (message: string) => void;
 	showWarning: (message: string) => void;
 	showError: (message: string) => void;
+	syncStatusIndicatorAnimation: () => void;
 };
 
 type InteractiveModePrototype = {
@@ -100,6 +101,7 @@ type InteractiveModePrototype = {
 	): void;
 	rebindCurrentSession(this: RebindContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
 	handleReloadCommand(this: ReloadCommandContext): Promise<void>;
+	syncStatusIndicatorAnimation(this: ReloadCommandContext): void;
 };
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrototype;
@@ -165,6 +167,7 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 		showStatus: overrides.showStatus ?? (() => {}),
 		showWarning: overrides.showWarning ?? (() => {}),
 		showError: overrides.showError ?? (() => {}),
+		syncStatusIndicatorAnimation: interactiveModePrototype.syncStatusIndicatorAnimation,
 	};
 }
 

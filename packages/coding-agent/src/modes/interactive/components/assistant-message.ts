@@ -47,6 +47,7 @@ export class AssistantMessageComponent extends Container {
 	private hiddenThinkingTextSlots: Array<{ styledLabel: string; outputPad: number; text: Text }> = [];
 	private statusTextSlot?: { styledText: string; outputPad: number; text: Text };
 	private zoneLines?: { source: readonly string[]; lines: string[] };
+	private renderCacheEvicted = false;
 
 	constructor(
 		message?: AssistantMessage,
@@ -79,10 +80,27 @@ export class AssistantMessageComponent extends Container {
 
 	override invalidate(): void {
 		this.zoneLines = undefined;
+		this.renderCacheEvicted = false;
 		super.invalidate();
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);
 		}
+	}
+
+	/**
+	 * Release cached Markdown/text subtrees and rendered lines without eagerly rebuilding.
+	 * The next render() transparently rebuilds from `lastMessage` if this row is shown again.
+	 */
+	evictRenderCache(): void {
+		this.zoneLines = undefined;
+		this.renderCacheEvicted = true;
+		this.contentContainer.clear();
+		this.markdownSlots = [];
+		this.spacerSlots = [];
+		this.thinkingRegionSlots = [];
+		this.hiddenThinkingTextSlots = [];
+		this.statusTextSlot = undefined;
+		super.invalidate();
 	}
 
 	setHideThinkingBlock(hide: boolean): void {
@@ -113,6 +131,12 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	override render(width: number): readonly string[] {
+		if (this.renderCacheEvicted) {
+			this.renderCacheEvicted = false;
+			if (this.lastMessage) {
+				this.updateContent(this.lastMessage);
+			}
+		}
 		const lines = super.render(width);
 		if (this.hasToolCalls || lines.length === 0) {
 			return lines;
@@ -129,6 +153,7 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
+		this.renderCacheEvicted = false;
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 

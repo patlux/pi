@@ -1,5 +1,6 @@
-import { type Component, Container, Text } from "@earendil-works/pi-tui";
+import { type Component, Container, Text, type TUI } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { WorkingStatusIndicator } from "../src/modes/interactive/components/status-indicator.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -342,5 +343,65 @@ describe("InteractiveMode extension dialogs", () => {
 		await expect(confirmed).resolves.toBe(true);
 		expect(context.focused).toBe(customEditor);
 		expect(context.editorContainer.children).toEqual([customEditor]);
+	});
+
+	it("pauses an embedded working status spinner while an extension dialog hides the editor", async () => {
+		vi.useFakeTimers();
+		try {
+			const context = createContext();
+			const statusContainer = new Container();
+			const embeddableEditor = Object.assign(context.editor, {
+				embedWorkingStatus: true,
+				setWorkingStatusIndicator: vi.fn(),
+			});
+			context.editorContainer.addChild(embeddableEditor);
+			Object.assign(context, {
+				defaultEditor: embeddableEditor,
+				statusContainer,
+				activeStatusIndicator: undefined,
+				activeWorkingIndicatorEmbedded: false,
+				activeStatusIndicatorPaused: false,
+			});
+
+			const uiArg: TUI = Object.assign(Object.create(null), context.ui);
+			const indicator = new WorkingStatusIndicator(uiArg, "Working");
+			const showStatusIndicator = Reflect.get(context, "showStatusIndicator");
+			if (typeof showStatusIndicator !== "function") {
+				throw new Error("Expected showStatusIndicator method on InteractiveMode");
+			}
+			showStatusIndicator.call(context, indicator);
+			const renderMock = context.ui.requestRender as ReturnType<typeof vi.fn>;
+			renderMock.mockClear();
+
+			// While the editor is visible, the 80 ms spinner ticks normally.
+			vi.advanceTimersByTime(240);
+			expect(renderMock).toHaveBeenCalledTimes(3);
+			renderMock.mockClear();
+
+			// Opening an inline extension dialog replaces the editor in editorContainer:
+			// the hidden embedded spinner must pause and emit zero ticks while waiting.
+			const choice = context.showExtensionSelector("Answer this question", ["Option A", "Option B"]);
+			renderMock.mockClear();
+			vi.advanceTimersByTime(800);
+			expect(renderMock).toHaveBeenCalledTimes(0);
+
+			// Calling showStatusIndicator while the dialog is still open must also stay paused.
+			const secondIndicator = new WorkingStatusIndicator(uiArg, "Working");
+			showStatusIndicator.call(context, secondIndicator);
+			renderMock.mockClear();
+			vi.advanceTimersByTime(400);
+			expect(renderMock).toHaveBeenCalledTimes(0);
+
+			// Answering the dialog restores the editor and resumes spinner ticks cleanly.
+			context.focused?.handleInput?.("\r");
+			await expect(choice).resolves.toBe("Option A");
+			renderMock.mockClear();
+			vi.advanceTimersByTime(240);
+			expect(renderMock).toHaveBeenCalledTimes(3);
+
+			secondIndicator.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

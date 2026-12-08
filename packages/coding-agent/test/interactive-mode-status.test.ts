@@ -199,6 +199,8 @@ describe("InteractiveMode pending user bash output", () => {
 			"updatePendingMessagesDisplay",
 			"getAllQueuedMessages",
 			"flushPendingBashComponents",
+			"clearIdleMemoryTrimTimer",
+			"scheduleIdleMemoryTrim",
 			"handleEvent",
 		]) {
 			fakeThis[name] = (InteractiveMode as any).prototype[name].bind(fakeThis);
@@ -349,6 +351,7 @@ describe("InteractiveMode.showExtensionCustom", () => {
 		pushExtensionDialog: (InteractiveMode as any).prototype.pushExtensionDialog,
 		removeExtensionDialog: (InteractiveMode as any).prototype.removeExtensionDialog,
 		showTopExtensionDialog: (InteractiveMode as any).prototype.showTopExtensionDialog,
+		syncStatusIndicatorAnimation: (InteractiveMode as any).prototype.syncStatusIndicatorAnimation,
 	});
 
 	test("overlay custom UI reclaims input after non-overlay custom UI closes", async () => {

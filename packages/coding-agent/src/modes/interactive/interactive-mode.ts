@@ -251,12 +251,6 @@ function isExpandable(obj: unknown): obj is Expandable {
 	return typeof obj === "object" && obj !== null && "setExpanded" in obj && typeof obj.setExpanded === "function";
 }
 
-function releaseTransientMemory(): void {
-	clearImageCache();
-	const runtime = globalThis as { Bun?: { gc?: (sync?: boolean) => void } };
-	runtime.Bun?.gc?.(false);
-}
-
 class ExpandableText extends ThemedText implements Expandable {
 	private readonly state: { expanded: boolean };
 
@@ -617,6 +611,7 @@ export class InteractiveMode {
 	private pendingUserInputs: string[] = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
+	private activeStatusIndicatorPaused = false;
 	private readonly idleStatus = new IdleStatus();
 	private workingMessage: string | undefined = undefined;
 	private workingVisible = true;
@@ -647,6 +642,8 @@ export class InteractiveMode {
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
+	// Completed tool components waiting for their persisted ToolResultMessage on message_end.
+	private recentCompletedTools = new Map<string, ToolExecutionComponent>();
 
 	// Tool output expansion state
 	private toolOutputExpanded = false;
@@ -686,6 +683,10 @@ export class InteractiveMode {
 
 	// Shutdown state
 	private shutdownRequested = false;
+
+	// Debounced idle memory reclamation after startup or an agent run settles
+	private idleMemoryTrimTimer: ReturnType<typeof setTimeout> | undefined;
+	private deepIdleMemoryTrimTimer: ReturnType<typeof setTimeout> | undefined;
 
 	/** Reports working, blocked, done, and error states to terminals that support OSC 7501. */
 	private readonly programStatus = new ProgramStatusReporter(
@@ -1299,6 +1300,7 @@ export class InteractiveMode {
 			this.ui.invalidate();
 			this.ui.requestRender();
 		});
+		this.scheduleIdleMemoryTrim();
 	}
 
 	/**
@@ -2456,7 +2458,79 @@ export class InteractiveMode {
 		return true;
 	}
 
+	private clearIdleMemoryTrimTimer(): void {
+		if (this.idleMemoryTrimTimer !== undefined) {
+			clearTimeout(this.idleMemoryTrimTimer);
+			this.idleMemoryTrimTimer = undefined;
+		}
+		if (this.deepIdleMemoryTrimTimer !== undefined) {
+			clearTimeout(this.deepIdleMemoryTrimTimer);
+			this.deepIdleMemoryTrimTimer = undefined;
+		}
+	}
+
+	private evictComponentRenderCaches(component: Component): void {
+		if (component instanceof ToolExecutionComponent || component instanceof AssistantMessageComponent) {
+			component.evictRenderCache();
+			return;
+		}
+		if (component instanceof Container) {
+			for (const child of component.children) {
+				this.evictComponentRenderCaches(child);
+			}
+			return;
+		}
+		component.invalidate?.();
+	}
+
+	private evictOffscreenRenderCaches(keepHotTail = 16): void {
+		const children = this.chatContainer.children;
+		const evictCount = children.length - keepHotTail;
+		for (let i = 0; i < evictCount; i++) {
+			const child = children[i];
+			if (child) {
+				this.evictComponentRenderCaches(child);
+			}
+		}
+	}
+
+	private scheduleIdleMemoryTrim(): void {
+		this.clearIdleMemoryTrimTimer();
+		if (this.shutdownRequested) return;
+		this.idleMemoryTrimTimer = setTimeout(() => {
+			this.idleMemoryTrimTimer = undefined;
+			if (!this.isInitialized || !this.session.isIdle || this.session.isCompacting || this.session.isRetrying) {
+				return;
+			}
+			this.releaseTransientMemory(true);
+		}, 15_000);
+		this.idleMemoryTrimTimer.unref?.();
+
+		this.deepIdleMemoryTrimTimer = setTimeout(() => {
+			this.deepIdleMemoryTrimTimer = undefined;
+			if (!this.isInitialized || !this.session.isIdle || this.session.isCompacting || this.session.isRetrying) {
+				return;
+			}
+			this.sessionManager.dehydrateOlderActiveEntries(32);
+			this.evictOffscreenRenderCaches(16);
+			this.releaseTransientMemory(true);
+			this.releaseTransientMemory(true);
+		}, 120_000);
+		this.deepIdleMemoryTrimTimer.unref?.();
+	}
+
+	private releaseTransientMemory(sync = false): void {
+		clearImageCache();
+		this.sessionManager.releaseIdleCaches();
+		const bunRuntime: unknown = Reflect.get(globalThis, "Bun");
+		if (typeof bunRuntime === "object" && bunRuntime !== null) {
+			const gc: unknown = Reflect.get(bunRuntime, "gc");
+			if (typeof gc === "function") gc.call(bunRuntime, sync);
+		}
+	}
+
 	private renderCurrentSessionState(): void {
+		this.clearIdleMemoryTrimTimer();
 		this.loadedResourcesContainer.clear();
 		this.chatContainer.clear();
 		this.pendingMessagesContainer.clear();
@@ -2465,8 +2539,10 @@ export class InteractiveMode {
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
-		releaseTransientMemory();
+		this.recentCompletedTools.clear();
+		this.releaseTransientMemory();
 		this.renderInitialMessages();
+		this.scheduleIdleMemoryTrim();
 	}
 
 	/**
@@ -2572,14 +2648,37 @@ export class InteractiveMode {
 		return true;
 	}
 
+	/**
+	 * Pause an embedded status spinner whenever the editor is hidden behind a dialog/selector in
+	 * `editorContainer`, so unanswered prompts do not fire 80 ms re-renders indefinitely.
+	 */
+	private syncStatusIndicatorAnimation(): void {
+		if (!this.activeStatusIndicator || !this.activeWorkingIndicatorEmbedded) {
+			this.activeStatusIndicatorPaused = false;
+			return;
+		}
+		const editorVisible = this.editorContainer.children.includes(this.editor);
+		if (editorVisible) {
+			if (this.activeStatusIndicatorPaused) {
+				this.activeStatusIndicatorPaused = false;
+				this.activeStatusIndicator.start();
+			}
+		} else if (!this.activeStatusIndicatorPaused) {
+			this.activeStatusIndicatorPaused = true;
+			this.activeStatusIndicator.stop();
+		}
+	}
+
 	private showStatusIndicator(indicator: StatusIndicator): void {
 		this.activeStatusIndicator?.dispose();
 		this.activeStatusIndicator = indicator;
 		this.activeWorkingIndicatorEmbedded = false;
+		this.activeStatusIndicatorPaused = false;
 		this.statusContainer.clear();
 		this.setEditorWorkingStatusIndicator(undefined);
 		if (this.setEditorWorkingStatusIndicator(indicator)) {
 			this.activeWorkingIndicatorEmbedded = true;
+			this.syncStatusIndicatorAnimation();
 			return;
 		}
 		this.statusContainer.addChild(indicator);
@@ -2594,6 +2693,7 @@ export class InteractiveMode {
 		clearedIndicator?.dispose();
 		this.activeStatusIndicator = undefined;
 		this.activeWorkingIndicatorEmbedded = false;
+		this.activeStatusIndicatorPaused = false;
 		this.statusContainer.clear();
 		this.setEditorWorkingStatusIndicator(undefined);
 		if (
@@ -2638,6 +2738,8 @@ export class InteractiveMode {
 		this.workingIndicatorOptions = options;
 		if (this.activeStatusIndicator?.kind === "working") {
 			this.activeStatusIndicator.setIndicator(options);
+			this.activeStatusIndicatorPaused = false;
+			this.syncStatusIndicatorAnimation();
 		}
 		this.ui.requestRender();
 	}
@@ -2978,6 +3080,7 @@ export class InteractiveMode {
 		const component = top?.component ?? this.editor;
 		this.editorContainer.clear();
 		this.editorContainer.addChild(component);
+		this.syncStatusIndicatorAnimation();
 		this.ui.setFocus(component);
 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
 		this.ui.requestRender();
@@ -3179,6 +3282,12 @@ export class InteractiveMode {
 			this.activeWorkingIndicatorEmbedded = this.setEditorWorkingStatusIndicator(this.activeStatusIndicator);
 			if (!this.activeWorkingIndicatorEmbedded) {
 				this.statusContainer.addChild(this.activeStatusIndicator);
+				if (this.activeStatusIndicatorPaused) {
+					this.activeStatusIndicatorPaused = false;
+					this.activeStatusIndicator.start();
+				}
+			} else {
+				this.syncStatusIndicatorAnimation();
 			}
 		}
 		if (!dialogOpen) this.ui.setFocus(this.editor as Component);
@@ -3701,7 +3810,9 @@ export class InteractiveMode {
 
 		switch (event.type) {
 			case "agent_start":
+				this.clearIdleMemoryTrimTimer();
 				this.pendingTools.clear();
+				this.recentCompletedTools.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
 				if (this.retryEscapeHandler) {
@@ -3851,6 +3962,14 @@ export class InteractiveMode {
 
 			case "message_end":
 				if (event.message.role === "user") break;
+				if (event.message.role === "toolResult") {
+					const completedTool = this.recentCompletedTools.get(event.message.toolCallId);
+					if (completedTool) {
+						this.recentCompletedTools.delete(event.message.toolCallId);
+						completedTool.bindPersistedResult(event.message);
+					}
+					break;
+				}
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
@@ -3945,6 +4064,7 @@ export class InteractiveMode {
 						durationMs: event.durationMs,
 					});
 					this.pendingTools.delete(event.toolCallId);
+					this.recentCompletedTools.set(event.toolCallId, component);
 					this.ui.requestRender();
 				}
 				break;
@@ -3961,6 +4081,10 @@ export class InteractiveMode {
 					this.streamingMessage = undefined;
 				}
 				this.pendingTools.clear();
+				this.recentCompletedTools.clear();
+				if (this.chatContainer.children.length > 200) {
+					this.evictOffscreenRenderCaches(64);
+				}
 
 				this.ui.requestRender();
 				break;
@@ -3970,9 +4094,11 @@ export class InteractiveMode {
 				this.flushPendingBashComponents();
 				this.ui.requestRender();
 				await this.checkShutdownRequested();
+				this.scheduleIdleMemoryTrim();
 				break;
 
 			case "compaction_start": {
+				this.clearIdleMemoryTrimTimer();
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(true);
 				}
@@ -4013,7 +4139,7 @@ export class InteractiveMode {
 						throw new Error("Completed compaction is missing from the session context");
 					}
 					this.chatContainer.clear();
-					releaseTransientMemory();
+					this.releaseTransientMemory();
 					// The latest compaction is prepended for model context; append it below at its chronological position.
 					this.renderSessionEntries(entries.slice(1));
 					this.addMessageToChat(
@@ -4411,7 +4537,7 @@ export class InteractiveMode {
 				// Match tool results to pending tool components
 				const component = renderedPendingTools.get(message.toolCallId);
 				if (component) {
-					component.updateResult(message);
+					component.updateResultFromMessage(message);
 					renderedPendingTools.delete(message.toolCallId);
 				}
 			} else {
@@ -5280,6 +5406,7 @@ export class InteractiveMode {
 			this.activeSelectorDispose = undefined;
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
+			this.syncStatusIndicatorAnimation();
 			this.ui.setFocus(this.editor);
 		};
 		const created = create(done);
@@ -5289,6 +5416,7 @@ export class InteractiveMode {
 		this.activeSelectorDispose = dispose;
 		this.editorContainer.clear();
 		this.editorContainer.addChild(created.component);
+		this.syncStatusIndicatorAnimation();
 		this.ui.setFocus(created.focus);
 		this.ui.requestRender();
 	}
@@ -6581,6 +6709,7 @@ export class InteractiveMode {
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
+			this.syncStatusIndicatorAnimation();
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -6603,6 +6732,7 @@ export class InteractiveMode {
 
 		this.editorContainer.clear();
 		this.editorContainer.addChild(dialog);
+		this.syncStatusIndicatorAnimation();
 		this.ui.setFocus(dialog);
 		this.ui.requestRender();
 	}
@@ -6629,12 +6759,14 @@ export class InteractiveMode {
 
 		this.editorContainer.clear();
 		this.editorContainer.addChild(dialog);
+		this.syncStatusIndicatorAnimation();
 		this.ui.setFocus(dialog);
 		this.ui.requestRender();
 
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
+			this.syncStatusIndicatorAnimation();
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -6766,12 +6898,14 @@ export class InteractiveMode {
 		);
 		this.editorContainer.clear();
 		this.editorContainer.addChild(dialog);
+		this.syncStatusIndicatorAnimation();
 		this.ui.setFocus(dialog);
 		this.ui.requestRender();
 
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
+			this.syncStatusIndicatorAnimation();
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -6865,6 +6999,7 @@ export class InteractiveMode {
 		const previousEditor = this.editor;
 		this.editorContainer.clear();
 		this.editorContainer.addChild(reloadBox);
+		this.syncStatusIndicatorAnimation();
 		this.ui.setFocus(reloadBox);
 		this.ui.requestRender(true);
 		await new Promise((resolve) => process.nextTick(resolve));
@@ -6872,6 +7007,7 @@ export class InteractiveMode {
 		const dismissReloadBox = (editor: Component) => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(editor);
+			this.syncStatusIndicatorAnimation();
 			this.ui.setFocus(editor);
 			this.ui.requestRender();
 		};
@@ -7523,6 +7659,8 @@ export class InteractiveMode {
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		this.clearIdleMemoryTrimTimer();
+		this.recentCompletedTools.clear();
 		this.disposeActiveSelector();
 		if (this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);

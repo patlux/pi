@@ -418,9 +418,13 @@ type ClearStatusContext = {
 	ui: { getClearOnShrink: () => boolean };
 	idleStatus: Component;
 	setEditorWorkingStatusIndicator(indicator: StatusIndicator | undefined): boolean;
+	// Only showStatusIndicator needs these: it pauses an embedded indicator while the editor is hidden.
+	editorContainer?: { children: unknown[] };
+	syncStatusIndicatorAnimation?(): void;
 };
 
 type InteractiveModePrototype = {
+	syncStatusIndicatorAnimation(this: ClearStatusContext): void;
 	showStatusIndicator(this: ClearStatusContext, indicator: StatusIndicator): void;
 	clearStatusIndicator(this: ClearStatusContext, kind?: StatusIndicatorKind): void;
 	setEditorWorkingStatusIndicator(this: ClearStatusContext, indicator: StatusIndicator | undefined): boolean;
@@ -443,6 +447,8 @@ describe("clear-on-shrink status spacing", () => {
 			ui: { getClearOnShrink: () => true },
 			idleStatus: new Text("", 0, 0),
 			setEditorWorkingStatusIndicator: interactiveModePrototype.setEditorWorkingStatusIndicator,
+			editorContainer: { children: [editor] },
+			syncStatusIndicatorAnimation: interactiveModePrototype.syncStatusIndicatorAnimation,
 		};
 		const indicators = [
 			new WorkingStatusIndicator(tui, "Working"),

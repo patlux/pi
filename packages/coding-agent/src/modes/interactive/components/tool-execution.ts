@@ -1,3 +1,4 @@
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
 	Box,
 	type Component,
@@ -221,23 +222,47 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	/**
+	 * Populate from a persisted ToolResultMessage directly (without eagerly copying `content` or
+	 * `details` by value), so SessionManager cold dehydration can release heavy payloads in place.
+	 */
+	updateResultFromMessage(message: ToolResultMessage): void {
+		this.result = message;
+		this.isPartial = false;
+		this.updateDisplay();
+	}
+
+	/**
+	 * Rebind an already-rendered completed tool row to its persisted ToolResultMessage so
+	 * subsequent cold dehydration releases `details` and large `content` strings without redrawing.
+	 */
+	bindPersistedResult(message: ToolResultMessage): void {
+		this.result = message;
+		this.isPartial = false;
+	}
+
 	setExpanded(expanded: boolean): void {
+		if (this.expanded === expanded) return;
 		this.expanded = expanded;
 		this.updateDisplay();
 	}
 
 	setOutputPad(outputPad: number): void {
+		if (this.outputPad === outputPad) return;
 		this.outputPad = outputPad;
 		this.updateDisplay();
 	}
 
 	setShowImages(show: boolean): void {
+		if (this.showImages === show) return;
 		this.showImages = show;
 		this.updateDisplay();
 	}
 
 	setImageWidthCells(width: number): void {
-		this.imageWidthCells = Math.max(1, Math.floor(width));
+		const nextWidth = Math.max(1, Math.floor(width));
+		if (this.imageWidthCells === nextWidth) return;
+		this.imageWidthCells = nextWidth;
 		this.updateDisplay();
 	}
 
@@ -245,6 +270,30 @@ export class ToolExecutionComponent extends Container {
 		this.cachedSelfRender = undefined;
 		super.invalidate();
 		this.updateDisplay();
+	}
+
+	/**
+	 * Release rendered child subtrees and cached output strings while keeping args/result so
+	 * the next render() transparently rebuilds if this component is rendered again.
+	 */
+	evictRenderCache(): void {
+		this.argsPending = true;
+		this.cachedSelfRender = undefined;
+		this.contentBox.clear();
+		this.selfRenderContainer.clear();
+		this.contentText.setText("");
+		this.callRendererComponent = undefined;
+		this.resultRendererComponent = undefined;
+		for (const img of this.imageComponents) {
+			this.removeChild(img);
+		}
+		this.imageComponents = [];
+		this.imageSources = [];
+		for (const spacer of this.imageSpacers) {
+			this.removeChild(spacer);
+		}
+		this.imageSpacers = [];
+		super.invalidate();
 	}
 
 	override render(width: number): readonly string[] {

@@ -633,14 +633,16 @@ const SESSION_HEADER_READ_BUFFER_SIZE = 4096;
 /** Bound synchronous header discovery while allowing large cwd and custom metadata fields. */
 const MAX_SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
 
-// Pre-compaction / inactive cold payload dehydration thresholds.
+// Pre-compaction / inactive and older-active cold payload dehydration thresholds.
 const COLD_IMAGE_DATA_MIN_CHARS = 1024;
 const COLD_TEXT_MIN_CHARS = 8 * 1024;
-const COLD_DETAILS_MIN_BYTES = 8 * 1024;
+const COLD_DETAILS_MIN_BYTES = 4 * 1024;
 const COLD_COMPACTION_SUMMARY_MIN_CHARS = 1024;
 const COLD_COMPACTION_DETAILS_MIN_BYTES = 2048;
 const COLD_LINE_MIN_BYTES = 1536;
-const COLD_LINE_MIN_BYTES_FOR_DETAILS = 16 * 1024;
+const COLD_LINE_MIN_BYTES_FOR_DETAILS = 4 * 1024;
+const DEFAULT_HOT_ACTIVE_ENTRIES = 64;
+const ACTIVE_DEHYDRATE_APPEND_STRIDE = 32;
 const STREAM_DEHYDRATE_MIN_FILE_BYTES = 256 * 1024;
 const COLD_FAST_CUSTOM_MIN_BYTES = 128;
 const COLD_FAST_CUSTOM_MSG_MIN_BYTES = 128;
@@ -880,6 +882,88 @@ class ColdRowStore {
 			return { ...fresh, message: msg as unknown as AssistantMessage };
 		}
 		return fresh;
+	}
+
+	/**
+	 * Convert a columnar cold row into a stable plain cold-fast entry without reading disk or
+	 * running JSON.parse, preserving object identity in `fileEntries` while keeping heavy fields
+	 * lazy on disk.
+	 */
+	materializeColdFastEntry(pos: number): SessionEntry | null {
+		const id = this.ids[pos];
+		if (!id) return null;
+		const kind = this.kinds[pos]!;
+		const offset = this.offsets[pos]!;
+		const length = this.lengths[pos]!;
+		const fl = this.flags[pos]!;
+		if (kind === NATIVE_ROW_KIND_CUSTOM) {
+			const entry: ColdTarget = {
+				type: "custom",
+				customType: this.strPool[this.auxIdx[pos]!]!,
+			};
+			Object.defineProperty(entry, "data", COLD_CUSTOM_DATA_DESC);
+			entry.id = id;
+			entry.parentId = this.getParentId(pos);
+			entry.timestamp = this.getTimestamp(pos);
+			attachColdRef(entry, this.reader, id, offset, length);
+			return entry as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_CUSTOM_MSG) {
+			const entry: ColdTarget = {
+				type: "custom_message",
+				customType: this.strPool[this.auxIdx[pos]!]!,
+			};
+			Object.defineProperty(entry, "content", COLD_CM_CONTENT_DESC);
+			entry.display = (fl & NATIVE_ROW_FLAG_BOOL_VAL) !== 0;
+			if ((fl & NATIVE_ROW_FLAG_HAS_DETAILS) !== 0) {
+				Object.defineProperty(entry, "details", COLD_CM_DETAILS_DESC);
+			}
+			entry.id = id;
+			entry.parentId = this.getParentId(pos);
+			entry.timestamp = this.getTimestamp(pos);
+			attachColdRef(entry, this.reader, id, offset, length);
+			return entry as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_TOOL_RESULT) {
+			const targetMsg: ColdTarget = {
+				role: "toolResult",
+				toolCallId: this.getToolCallId(pos),
+				toolName: this.strPool[this.auxIdx[pos]!]!,
+			};
+			Object.defineProperty(targetMsg, "content", COLD_MSG_CONTENT_DESC);
+			if ((fl & NATIVE_ROW_FLAG_HAS_DETAILS) !== 0) {
+				Object.defineProperty(targetMsg, "details", COLD_MSG_DETAILS_DESC);
+			}
+			targetMsg.isError = (fl & NATIVE_ROW_FLAG_BOOL_VAL) !== 0;
+			if ((fl & NATIVE_ROW_FLAG_HAS_DURATION) !== 0) {
+				const dur = this.toolDurations?.get(pos);
+				if (dur !== undefined) targetMsg.durationMs = dur;
+			}
+			targetMsg.timestamp = this.msgTs[pos]!;
+			attachColdRef(targetMsg, this.reader, id, offset, length);
+			return {
+				type: "message",
+				id,
+				parentId: this.getParentId(pos),
+				timestamp: this.getTimestamp(pos),
+				message: targetMsg,
+			} as unknown as SessionEntry;
+		}
+		if (kind === NATIVE_ROW_KIND_ASSISTANT) {
+			// Preserve optional assistant tail fields (responseModel, responseId, thinkingLevel, ...)
+			// while still keeping `content` lazy on disk.
+			const fresh = this.readFresh(pos);
+			if (fresh && fresh.type === "message" && fresh.message.role === "assistant") {
+				const msg = { ...fresh.message } as unknown as ColdTarget;
+				const hasText =
+					(fl & NATIVE_ROW_FLAG_HAS_TEXT_KNOWN) !== 0 ? (fl & NATIVE_ROW_FLAG_HAS_TEXT) !== 0 : undefined;
+				attachColdRef(msg, this.reader, id, offset, length, hasText);
+				Object.defineProperty(msg, "content", COLD_MSG_CONTENT_DESC);
+				return { ...fresh, message: msg as unknown as AssistantMessage };
+			}
+			return null;
+		}
+		return null;
 	}
 
 	buildUsage(asstIdx: number): Usage {
@@ -4201,6 +4285,7 @@ export class SessionManager {
 	private coldEntryRestorers: Map<string, ColdEntryRestorer> = new Map();
 	private coldFastIds: Set<string> = new Set();
 	private persistedFileBytes = 0;
+	private appendsSinceActiveDehydrate = 0;
 	private readonly coldEntryReader: ColdEntryReader = createColdEntryReader(() => this.sessionFile);
 
 	/**
@@ -4277,6 +4362,7 @@ export class SessionManager {
 			this.coldEntryRestorers = loaded.restorers;
 			this.coldFastIds = loaded.coldFastIds;
 			this.persistedFileBytes = loaded.fileBytes;
+			this.appendsSinceActiveDehydrate = 0;
 			if (loaded.coldStore && loaded.idToPos) {
 				const header = entries[0] as SessionHeader;
 				this.fileEntries = entries;
@@ -4510,6 +4596,23 @@ export class SessionManager {
 		}
 	}
 
+	private _dehydratePersistedEntry(entry: SessionEntry): boolean {
+		if (this.coldFastIds.has(entry.id) || this.coldEntryRestorers.has(entry.id)) return false;
+		const span = this.entryByteSpans.get(entry.id);
+		if (!span) return false;
+		if (dehydrateZeroClosureEntry(entry, span, this.coldEntryReader)) {
+			this.coldFastIds.add(entry.id);
+			return true;
+		}
+		if (span.length < COLD_LINE_MIN_BYTES) return false;
+		const restorer = dehydrateSessionEntry(entry, span, this.coldEntryReader);
+		if (restorer) {
+			this.coldEntryRestorers.set(entry.id, restorer);
+			return true;
+		}
+		return false;
+	}
+
 	private _rehydrateActiveBranch(): void {
 		if (
 			((this.coldStore === null || this.coldStore.coldCount === 0) &&
@@ -4519,7 +4622,56 @@ export class SessionManager {
 		) {
 			return;
 		}
-		this._rehydrateEntries(this.buildContextEntries());
+		const activeEntries = this.buildContextEntries();
+		const hotStart = Math.max(0, activeEntries.length - DEFAULT_HOT_ACTIVE_ENTRIES);
+		// Keep older active entries dehydrated on disk-backed sessions without compactions
+		// (e.g. external-context providers) while preserving stable object identity in fileEntries.
+		for (let i = 0; i < hotStart; i++) {
+			const entry = activeEntries[i];
+			const pos = this.idToPos.get(entry.id);
+			if (pos === undefined) continue;
+			if (this.fileEntries[pos] === null) {
+				const cold = this.coldStore;
+				const fastCold = cold ? cold.materializeColdFastEntry(pos) : null;
+				if (fastCold && cold) {
+					this.fileEntries[pos] = fastCold;
+					this.entryByteSpans.set(fastCold.id, cold.offsets[pos]!, cold.lengths[pos]!);
+					this.coldFastIds.add(fastCold.id);
+					cold.kinds[pos] = COLD_KIND_NONE;
+					cold.coldCount--;
+				} else {
+					const materialized = this._materializePos(pos);
+					if (materialized) {
+						this._dehydratePersistedEntry(materialized);
+					}
+				}
+			} else {
+				this._dehydratePersistedEntry(entry);
+			}
+		}
+		this._rehydrateEntries(hotStart > 0 ? activeEntries.slice(hotStart) : activeEntries);
+	}
+
+	/**
+	 * Dehydrate heavy payloads (`details`, large `toolResult` text/images, thinking, large args,
+	 * custom data) on persisted active-branch entries older than the newest `keepRecent` entries.
+	 * Prevents unbounded RAM growth in long uncompacted sessions (such as external-context agents).
+	 */
+	dehydrateOlderActiveEntries(keepRecent = DEFAULT_HOT_ACTIVE_ENTRIES): number {
+		if (!this.persist || !this.flushed || !this.sessionFile || this.leafId === null) return 0;
+		const activeEntries = this.buildContextEntries();
+		const limit = activeEntries.length - Math.max(0, keepRecent);
+		if (limit <= 0) return 0;
+		let dehydrated = 0;
+		for (let i = 0; i < limit; i++) {
+			const entry = activeEntries[i];
+			const pos = this.idToPos.get(entry.id);
+			if (pos === undefined || this.fileEntries[pos] === null) continue;
+			if (this._dehydratePersistedEntry(entry)) {
+				dehydrated++;
+			}
+		}
+		return dehydrated;
 	}
 
 	private _dehydrateInactiveEntries(): void {
@@ -4534,18 +4686,7 @@ export class SessionManager {
 			const entry = this.fileEntries[i];
 			if (!entry || entry.type === "session") continue;
 			if (activeIds.has(entry.id)) continue;
-			if (this.coldFastIds.has(entry.id) || this.coldEntryRestorers.has(entry.id)) continue;
-			const span = this.entryByteSpans.get(entry.id);
-			if (!span) continue;
-			if (dehydrateZeroClosureEntry(entry, span, this.coldEntryReader)) {
-				this.coldFastIds.add(entry.id);
-				continue;
-			}
-			if (span.length < COLD_LINE_MIN_BYTES) continue;
-			const restorer = dehydrateSessionEntry(entry, span, this.coldEntryReader);
-			if (restorer) {
-				this.coldEntryRestorers.set(entry.id, restorer);
-			}
+			this._dehydratePersistedEntry(entry);
 		}
 	}
 
@@ -4574,6 +4715,7 @@ export class SessionManager {
 		this.persistedFileBytes = offset;
 		if (this.flushed) {
 			this._dehydrateInactiveEntries();
+			this.dehydrateOlderActiveEntries();
 		}
 	}
 
@@ -4700,6 +4842,13 @@ export class SessionManager {
 				thinkingLevel,
 				model,
 			};
+		}
+		if (this.flushed && this.idToPos.size > DEFAULT_HOT_ACTIVE_ENTRIES) {
+			this.appendsSinceActiveDehydrate++;
+			if (this.appendsSinceActiveDehydrate >= ACTIVE_DEHYDRATE_APPEND_STRIDE) {
+				this.appendsSinceActiveDehydrate = 0;
+				this.dehydrateOlderActiveEntries(DEFAULT_HOT_ACTIVE_ENTRIES);
+			}
 		}
 	}
 
@@ -5181,9 +5330,14 @@ export class SessionManager {
 		return this.entriesEpoch;
 	}
 
-	/** Number of inactive/pre-compaction entries with dehydrated cold payloads on disk. */
+	/** Number of inactive/pre-compaction or older-active entries with dehydrated cold payloads on disk. */
 	getColdEntryCount(): number {
 		return (this.coldStore?.coldCount ?? 0) + this.coldFastIds.size + this.coldEntryRestorers.size;
+	}
+
+	/** Release transient cold-entry read caches and idle file descriptors without losing session data. */
+	releaseIdleCaches(): void {
+		this.coldEntryReader.clear();
 	}
 
 	/**
