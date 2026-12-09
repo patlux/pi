@@ -45,7 +45,9 @@ function getSemver(): typeof import("semver") {
 	semverModule ??= require("semver") as typeof import("semver");
 	return semverModule;
 }
-const SIMPLE_EXACT_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+// At most 15 digits per component: semver rejects components above Number.MAX_SAFE_INTEGER, so longer
+// ones take the semver path.
+const SIMPLE_EXACT_SEMVER_RE = /^(?:0|[1-9]\d{0,14})\.(?:0|[1-9]\d{0,14})\.(?:0|[1-9]\d{0,14})$/;
 
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcess } from "../utils/child-process.ts";

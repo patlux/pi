@@ -18,7 +18,9 @@ import { detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats
 import { prepareCompaction as corePrepareCompaction } from "../src/core/compaction/compaction.ts";
 import { computeFileLists, createFileOps, extractFileOpsFromMessage } from "../src/core/compaction/utils.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
+import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { getColdAssistantHasText, type SessionEntry, SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { generateDiffString } from "../src/core/tools/edit-diff.ts";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
 import { prepareCompaction as publicPrepareCompaction } from "../src/index.ts";
@@ -35,6 +37,18 @@ import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
 import { createHarness } from "./suite/harness.ts";
 
 const tui = { requestRender: () => {} } as unknown as TUI;
+
+/** How the package manager reads an `npm:` source; `parseSource` is private, so it is reached without a cast. */
+function parseNpmSource(manager: object, source: string): { pinned: unknown; range: unknown } {
+	if (!("parseSource" in manager) || typeof manager.parseSource !== "function") {
+		throw new Error("package manager has no parseSource()");
+	}
+	const parsed: unknown = manager.parseSource(source);
+	if (typeof parsed !== "object" || parsed === null || !("pinned" in parsed) || !("range" in parsed)) {
+		throw new Error(`Expected an npm source: ${source}`);
+	}
+	return { pinned: parsed.pinned, range: parsed.range };
+}
 
 /** Text of a tool result entry's first content block, or undefined for any other entry. */
 function firstToolResultText(entry: SessionEntry | undefined): string | undefined {
@@ -1006,6 +1020,32 @@ describe("chat performance optimizations", () => {
 		row.setExpanded(true);
 		expect(callCount).toBe(callsBefore + 1);
 		expect(resultCount).toBe(resultsBefore + 1);
+	});
+
+	it("package manager exact-version fast path agrees with semver at its numeric limits", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-exact-semver-"));
+		try {
+			const manager = new DefaultPackageManager({
+				cwd: dir,
+				agentDir: dir,
+				settingsManager: SettingsManager.inMemory(),
+			});
+			expect(parseNpmSource(manager, "npm:pkg@1.2.3")).toEqual({ pinned: true, range: "1.2.3" });
+			expect(parseNpmSource(manager, "npm:pkg@^1.2.3")).toEqual({ pinned: false, range: ">=1.2.3 <2.0.0-0" });
+			expect(parseNpmSource(manager, "npm:pkg@1.2.3-beta.1")).toEqual({ pinned: true, range: "1.2.3-beta.1" });
+			// Number.MAX_SAFE_INTEGER is the largest component semver accepts.
+			expect(parseNpmSource(manager, "npm:pkg@9007199254740991.0.0")).toEqual({
+				pinned: true,
+				range: "9007199254740991.0.0",
+			});
+			expect(parseNpmSource(manager, "npm:pkg@9007199254740992.0.0")).toEqual({ pinned: false, range: undefined });
+			expect(parseNpmSource(manager, "npm:pkg@1.2.99999999999999999999")).toEqual({
+				pinned: false,
+				range: undefined,
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	// Last in this file: it enables every grammar for the rest of the module's lifetime.
