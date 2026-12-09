@@ -30,6 +30,7 @@ export {
 	type BranchPreparation,
 	type BranchSummaryResult,
 	type CollectEntriesResult,
+	type CompactionPreparation,
 	type CompactionResult,
 	type CutPointResult,
 	calculateContextTokens,
@@ -46,6 +47,7 @@ export {
 	generateSummaryWithUsage,
 	getLastAssistantUsage,
 	prepareBranchEntries,
+	prepareCompaction,
 	serializeConversation,
 	shouldCompact,
 } from "./core/compaction/index.ts";

@@ -15,11 +15,13 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats.ts";
+import { prepareCompaction as corePrepareCompaction } from "../src/core/compaction/compaction.ts";
 import { computeFileLists, createFileOps, extractFileOpsFromMessage } from "../src/core/compaction/utils.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
 import { getColdAssistantHasText, SessionManager } from "../src/core/session-manager.ts";
 import { generateDiffString } from "../src/core/tools/edit-diff.ts";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
+import { prepareCompaction as publicPrepareCompaction } from "../src/index.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { FooterComponent } from "../src/modes/interactive/components/footer.ts";
 import { createMermaidMarkdownTransformer } from "../src/modes/interactive/components/mermaid.ts";
@@ -923,5 +925,9 @@ describe("chat performance optimizations", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("exports prepareCompaction from the package root", () => {
+		expect(publicPrepareCompaction).toBe(corePrepareCompaction);
 	});
 });
