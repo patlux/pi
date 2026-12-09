@@ -146,7 +146,7 @@ import { parseGitUrl } from "../../utils/git.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
 import { getCwdRelativePath, pathsEqual, resolvePath, shortenHomePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
-import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
+import { enableLazyHighlightLanguagesIfAvailable, loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { stripBom } from "../../utils/text.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
@@ -1271,6 +1271,12 @@ export class InteractiveMode {
 		// Initialize extensions first so resources are shown before messages
 		await this.rebindCurrentSession();
 
+		// Enable on-demand grammar resolution before rendering the initial messages, so startup
+		// does not invalidate and re-render the whole chat history once the grammars are enabled.
+		// Components rendered before this point are invalidated here instead, while the chat is still empty.
+		const lazyHighlightReady = enableLazyHighlightLanguagesIfAvailable();
+		if (lazyHighlightReady) this.ui.invalidate();
+
 		// Render initial messages AFTER showing loaded resources
 		this.renderInitialMessages();
 
@@ -1295,11 +1301,13 @@ export class InteractiveMode {
 		if (RADIUS_INTRO_ENABLED && !this.settingsManager.getRadiusIntroShown() && this.playRadius()) {
 			this.settingsManager.setRadiusIntroShown();
 		}
-		void loadAllHighlightLanguages().then(() => {
-			if (!this.isInitialized) return;
-			this.ui.invalidate();
-			this.ui.requestRender();
-		});
+		if (!lazyHighlightReady) {
+			void loadAllHighlightLanguages().then(() => {
+				if (!this.isInitialized) return;
+				this.ui.invalidate();
+				this.ui.requestRender();
+			});
+		}
 		this.scheduleIdleMemoryTrim();
 	}
 

@@ -18,7 +18,7 @@ import { detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats
 import { prepareCompaction as corePrepareCompaction } from "../src/core/compaction/compaction.ts";
 import { computeFileLists, createFileOps, extractFileOpsFromMessage } from "../src/core/compaction/utils.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
-import { getColdAssistantHasText, SessionManager } from "../src/core/session-manager.ts";
+import { getColdAssistantHasText, type SessionEntry, SessionManager } from "../src/core/session-manager.ts";
 import { generateDiffString } from "../src/core/tools/edit-diff.ts";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
 import { prepareCompaction as publicPrepareCompaction } from "../src/index.ts";
@@ -35,6 +35,13 @@ import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
 import { createHarness } from "./suite/harness.ts";
 
 const tui = { requestRender: () => {} } as unknown as TUI;
+
+/** Text of a tool result entry's first content block, or undefined for any other entry. */
+function firstToolResultText(entry: SessionEntry | undefined): string | undefined {
+	if (entry?.type !== "message" || entry.message.role !== "toolResult") return undefined;
+	const block = entry.message.content[0];
+	return block?.type === "text" ? block.text : undefined;
+}
 
 function toolCallMessage(name: "read" | "write" | "edit", path: string): AssistantMessage {
 	return {
@@ -929,5 +936,97 @@ describe("chat performance optimizations", () => {
 
 	it("exports prepareCompaction from the package root", () => {
 		expect(publicPrepareCompaction).toBe(corePrepareCompaction);
+	});
+
+	it("re-reads cold payloads after releasing the idle cold-entry caches", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-idle-cache-"));
+		try {
+			const sm = SessionManager.create(dir, dir);
+			const payload = "x".repeat(20_000);
+			const firstUser = sm.appendMessage({ role: "user", content: "old prompt", timestamp: 1 });
+			sm.appendMessage(fauxAssistantMessage("old answer"));
+			const bigTool = sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: payload }],
+				isError: false,
+				timestamp: 3,
+			});
+			const kept = sm.appendMessage({ role: "user", content: "recent prompt", timestamp: 4 });
+			sm.appendCompaction("summary", kept, 5000);
+
+			const file = sm.getSessionFile();
+			if (!file) throw new Error("session file was not created");
+			const reopened = SessionManager.open(file);
+			expect(reopened.getColdEntryCount()).toBeGreaterThan(0);
+			expect(firstToolResultText(reopened.getEntry(bigTool))).toBe(payload);
+			reopened.releaseIdleCaches();
+			expect(firstToolResultText(reopened.getEntry(bigTool))).toBe(payload);
+			expect(reopened.getEntry(firstUser)?.type).toBe("message");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("ToolExecutionComponent setters skip the renderers when the value is unchanged", () => {
+		let callCount = 0;
+		let resultCount = 0;
+		const row = new ToolExecutionComponent(
+			"custom_tool",
+			"call-guard",
+			{ q: 1 },
+			{},
+			{
+				renderShell: "self",
+				renderCall: () => {
+					callCount += 1;
+					return new Text("call", 0, 0);
+				},
+				renderResult: () => {
+					resultCount += 1;
+					return new Text("result", 0, 0);
+				},
+			},
+			tui,
+			"/",
+		);
+		row.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		const callsBefore = callCount;
+		const resultsBefore = resultCount;
+
+		// The constructor defaults: collapsed, images shown at 60 cells, output padding 1.
+		row.setExpanded(false);
+		row.setShowImages(true);
+		row.setImageWidthCells(60);
+		row.setOutputPad(1);
+		expect(callCount).toBe(callsBefore);
+		expect(resultCount).toBe(resultsBefore);
+
+		row.setExpanded(true);
+		expect(callCount).toBe(callsBefore + 1);
+		expect(resultCount).toBe(resultsBefore + 1);
+	});
+
+	// Last in this file: it enables every grammar for the rest of the module's lifetime.
+	it("enables on-demand syntax-highlight grammars synchronously, with the same result as the async loader", async () => {
+		expect(syntaxHighlight.supportsLanguage("dockerfile")).toBe(false);
+		const eagerCount = syntaxHighlight.getHighlightLanguageCount();
+
+		expect(syntaxHighlight.enableLazyHighlightLanguagesIfAvailable()).toBe(true);
+		expect(syntaxHighlight.supportsLanguage("dockerfile")).toBe(true);
+		const allCount = syntaxHighlight.getHighlightLanguageCount();
+		expect(allCount).toBeGreaterThan(eagerCount);
+
+		const theme = { keyword: (s: string) => `<kw>${s}</kw>` };
+		const dockerfile = "FROM node:22\nRUN npm ci\n";
+		const highlighted = syntaxHighlight.highlight(dockerfile, { language: "dockerfile", theme });
+		expect(highlighted).toContain("<kw>FROM</kw>");
+
+		// The async loader is a no-op afterwards and leaves the same grammars and output.
+		await syntaxHighlight.loadAllHighlightLanguages();
+		expect(syntaxHighlight.enableLazyHighlightLanguagesIfAvailable()).toBe(true);
+		expect(syntaxHighlight.getHighlightLanguageCount()).toBe(allCount);
+		expect(syntaxHighlight.highlight(dockerfile, { language: "dockerfile", theme })).toBe(highlighted);
 	});
 });

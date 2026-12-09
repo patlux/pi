@@ -538,6 +538,20 @@ function ensureAllAvailableLanguagesForAuto(subset?: string[]): void {
 
 let allLanguagesPromise: Promise<void> | undefined;
 
+/**
+ * Synchronously marks all grammars available when individual language files can be resolved
+ * on disk on demand. Returns false when they cannot, in which case callers load them with
+ * `loadAllHighlightLanguages()`. Calling this before the first render avoids rendering code
+ * blocks twice: once with the eager grammars and again after the remaining ones are enabled.
+ */
+export function enableLazyHighlightLanguagesIfAvailable(): boolean {
+	if (allLanguagesEnabled) return true;
+	if (!canResolveIndividualLanguages()) return false;
+	allLanguagesEnabled = true;
+	allLanguagesPromise = Promise.resolve();
+	return true;
+}
+
 export function loadAllHighlightLanguages(): Promise<void> {
 	if (!allLanguagesPromise) {
 		allLanguagesPromise = new Promise((resolve) => {
