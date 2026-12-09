@@ -94,6 +94,10 @@ const opts = parseArgs(process.argv.slice(2));
 const runtimeBin = opts.runtime === "bun" ? "bun" : process.execPath;
 const runtimeVersion = execFileSync(runtimeBin, ["--version"], { encoding: "utf8" }).trim();
 const workloads = opts.workloads.length > 0 ? opts.workloads : ALL_WORKLOADS;
+// The baseline checkout names the upstream release it was built from.
+const baselineVersion = JSON.parse(
+	fs.readFileSync(path.join(opts.baseline, "packages", "coding-agent", "package.json"), "utf8"),
+).version;
 
 // 1. Generate deterministic synthetic fixtures (reused if already present).
 const manifestRaw = execFileSync(
@@ -147,6 +151,7 @@ if (opts.json) {
 					platform: `${process.platform}-${process.arch}`,
 					cpus: os.cpus()[0]?.model ?? "unknown",
 					runtime: `${opts.runtime} ${runtimeVersion}`,
+					baselineVersion,
 					mimallocPurgeZero: opts.mimallocPurgeZero,
 					runs: opts.runs,
 				},
@@ -168,7 +173,7 @@ console.log(
 	`- Synthetic giant session: **${manifest.giantMb} MB** (${manifest.giantEntries.toLocaleString("en-US")} entries, pre-compaction screenshots & tool outputs)`,
 );
 console.log(`- Synthetic \`/resume\` directory: **${manifest.resumeSessions} sessions** (${manifest.resumeMb} MB total)\n`);
-console.log("| Workload | Metric | Upstream v1.8.0 | Fork (`patlux/pi`) | Improvement | SHA-256 Eq |");
+console.log(`| Workload | Metric | Upstream v${baselineVersion} | Fork (\`patlux/pi\`) | Improvement | SHA-256 Eq |`);
 console.log("| --- | --- | ---: | ---: | ---: | :---: |");
 
 const rows = [

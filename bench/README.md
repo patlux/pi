@@ -23,14 +23,24 @@ Every workload computes a **SHA-256 equivalence hash (`eqHash`)** over the full 
 
 ## Running the comparison
 
-1. Build both checkouts (upstream `v1.8.0` and this fork):
+1. Build both checkouts: the upstream release this fork is based on (see [`FORK.md`](../FORK.md), currently `v1.9.0`) and this fork.
 
    ```bash
-   # In a separate checkout of upstream earendil-works/pi v1.8.0:
+   # In a separate checkout of upstream earendil-works/pi at that release tag:
    npm ci --ignore-scripts && npm run build
 
    # In this fork checkout:
    npm ci --ignore-scripts && npm run build
+   ```
+
+   `npm run build` fetches the live provider catalogs. To build both checkouts from the same model data, whatever the day, use the catalog revision pinned in `nix/model-catalog.json` instead:
+
+   ```bash
+   # In this fork checkout; the first command hydrates the upstream checkout.
+   node scripts/hydrate-pinned-model-catalog.mjs /path/to/upstream-pi
+   node scripts/hydrate-pinned-model-catalog.mjs
+   # Then in each checkout:
+   npm run build:offline
    ```
 
    Optional (for Bun runtime native C99/pthreads session scanning):
