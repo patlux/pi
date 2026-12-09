@@ -1,24 +1,27 @@
 # Pi (Performance Fork)
 
-> **Community fork of [earendil-works/pi](https://github.com/earendil-works/pi) based on `v1.8.0`.**
+> **Community fork of [earendil-works/pi](https://github.com/earendil-works/pi) based on `v1.9.0`.**
 > Focused strictly on lower memory usage and faster long-chat performance, with 100% behavioral compatibility for existing `~/.pi` sessions, settings, and extensions.
 
-All optimizations are verified with cryptographic SHA-256 output equivalence checks against upstream `v1.8.0` across 12 workloads and the full upstream test suites (`packages/tui`, `packages/ai`, `packages/coding-agent`, and `test:scripts`). Every patch is kept clean and isolated so upstream can adopt any part of it directly.
+All optimizations are verified with cryptographic SHA-256 output equivalence checks against upstream `v1.9.0` across 12 workloads and with the upstream test suites (`packages/tui`, `packages/ai`, `packages/agent`, `packages/mcp`, `packages/coding-agent`, and `test:scripts`). Every patch is kept clean and isolated so upstream can adopt any part of it directly.
 
-Jump to: [Before / After](#before--after-10x-real-time-pty-captures) · [Benchmarks](#benchmarks-upstream-v180-vs-patluxpi) · [Installation & Updating](#installation--updating) · [What is optimized](#what-is-optimized)
+Jump to: [Before / After](#before--after-10x-real-time-pty-captures) · [Benchmarks](#benchmarks-upstream-vs-patluxpi) · [Installation & Updating](#installation--updating) · [What is optimized](#what-is-optimized)
 
 ## What you notice in daily use
 
 - **Large or compacted sessions without RAM spikes:** Opening a 498.4 MB compacted session in the standalone binary drops from **1,115 MB peak / 580 MB steady** to **71 MB peak / 59 MB steady** (**15.6x / 9.8x lower**). On a 959 MB RAM Linux VM under default Node.js heap limits, upstream crashes with V8 OOM at 470 MB while this fork opens the same session cleanly at **84.4 MB RSS**.
 - **Faster `/resume` and `/tree`:** Scanning 61 sessions (675.5 MB) in the standalone binary drops from **503 ms → 266 ms** (**1.9x faster**, 3.4x lower peak RAM); under Node.js/Nix, `/resume` is **6x–10x faster** and `/tree` open + navigation on 24,018 entries is **2.6x faster**.
 - **Smooth streaming in long chats:** 10k-line TUI differential rendering drops from **3.8 ms → 0.29 ms/frame** (**13.1x faster**), active 25k-entry turn loops are **50x+ faster**, and incremental syntax highlighting is **26x–35x faster**.
+- **Idle and never-compacted sessions give memory back:** A session that was never compacted keeps the large payloads (tool results, images, thinking blocks) of only its newest 64 entries in memory; older ones are read back from the session file on demand. A session left idle releases its image and cold-entry read caches after 15 seconds; after two minutes it also releases the payloads of all but the newest 32 entries and the render caches of off-screen messages, which rebuild on the next render.
 - **Drop-in compatibility:** Reads your existing `~/.pi` sessions, settings, themes, and extensions without migration.
 
 *Where gains come from:* The biggest memory reductions apply to long or compacted sessions containing screenshots and large tool outputs. TUI differential rendering, Markdown streaming, syntax highlighting, `/resume`, and startup improvements apply to everyday sessions as well.
 
+*Which release the figures are from:* The figures in this list were measured with the `v1.8.0`-based fork against upstream `v1.8.0`. [Benchmarks](#benchmarks-upstream-vs-patluxpi) states what has been re-measured against `v1.9.0`.
+
 ## Before / After (1.0x Real-Time PTY Captures)
 
-Both GIFs below are rendered side by side from real 1.0x PTY captures (similar to `asciinema`/`agg`, with no simulated typing or artificial delays). Each pane runs the actual `darwin-arm64` standalone binary (self-contained pure JS — the same build installed by `install.sh`) on identical synthetic fixtures. The memory bar and sparkline plot live macOS kernel physical memory footprint (`proc_pid_rusage` `ri_phys_footprint` / `ri_lifetime_max_phys_footprint`) sampled every 20 ms.
+Both GIFs below are rendered side by side from real 1.0x PTY captures (similar to `asciinema`/`agg`, with no simulated typing or artificial delays), recorded with the `v1.8.0`-based fork against upstream `v1.8.0`. Each pane runs the actual `darwin-arm64` standalone binary (self-contained pure JS — the same build installed by `install.sh`) on identical synthetic fixtures. The memory bar and sparkline plot live macOS kernel physical memory footprint (`proc_pid_rusage` `ri_phys_footprint` / `ri_lifetime_max_phys_footprint`) sampled every 20 ms.
 
 ### Opening a 498.4 MB session (24,018 entries) + `/tree`
 
@@ -48,9 +51,15 @@ Primary recordings and single-machine tables below were measured on the same mac
 | Recording setup | `86×22` PTY (`TERM=xterm-256color`, `COLORTERM=truecolor`), isolated `PI_CODING_AGENT_DIR` with offline dummy model config, `PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`, `MIMALLOC_PURGE_DELAY=0`, warmed binary and OS page cache before capture, rendered at 20 fps (1.0x real time) |
 | Benchmark harness | [`bench/compare.mjs`](bench/README.md), median of 3 interleaved runs per workload with bit-for-bit SHA-256 output equivalence verification |
 
-## Benchmarks (Upstream `v1.8.0` vs. `patlux/pi`)
+## Benchmarks (Upstream vs. `patlux/pi`)
 
 Results are grouped by **what ships out of the box** (Standalone Binary and Node.js / Nix) versus **optional source runs under uncompiled Bun**.
+
+Which release each part compares:
+
+- **Section 2** (Node.js, Apple M4 Max) was re-measured for this release: the fork at `v1.9.0` against upstream `v1.9.0`.
+- **Sections 1, 3, and 4** and the recordings above were measured with the `v1.8.0`-based fork against upstream `v1.8.0` and have not been repeated for `v1.9.0`.
+- For `v1.9.0`, all 12 workloads were also run under Bun `1.4.5` (B1 and B2 both with and without `libpi_fast`): upstream and fork produce identical SHA-256 hashes in every case.
 
 ### 1. Standalone Binary — What `install.sh` & GitHub Releases ship (100% Pure JS)
 
@@ -69,31 +78,33 @@ Self-contained `darwin-arm64` compiled binaries with `MIMALLOC_PURGE_DELAY=0` (s
 
 ### 2. Node.js `v22.22.0` — What Nix & Source Builds ship (100% Pure JS)
 
-Measured on Apple M4 Max via [`bench/compare.mjs`](bench/README.md) across all 12 deterministic workloads (median of 3 interleaved runs; identical SHA-256 output on every workload):
+Measured on Apple M4 Max via [`bench/compare.mjs`](bench/README.md) across all 12 deterministic workloads, the fork at `v1.9.0` against upstream `v1.9.0` (median of 3 interleaved runs; identical SHA-256 output on every workload):
 
-| Workload | Metric | Upstream `v1.8.0` | Fork (`patlux/pi`) | Gain | Equiv. |
+| Workload | Metric | Upstream `v1.9.0` | Fork (`patlux/pi`) | Gain | Equiv. |
 | --- | --- | ---: | ---: | ---: | :---: |
-| **B1** Open 498.4 MB session (24,018 entries) | Open time | 436.0 ms | **121.6 ms** | **3.6x faster** | ✓ exact |
-| **B1** Open 498.4 MB session | Peak / Post-GC RAM | 657 / 618 MB | **70 / 68 MB** | **9.4x / 9.1x lower** | ✓ exact |
+| **B1** Open 498.4 MB session (24,018 entries) | Open time | 408.6 ms | **114.6 ms** | **3.6x faster** | ✓ exact |
+| **B1** Open 498.4 MB session | Peak / Post-GC RAM | 659 / 618 MB | **70 / 68 MB** | **9.4x / 9.1x lower** | ✓ exact |
 | **B1** Open 498.4 MB session | JS heap (post-GC) | 508.8 MB | **20.6 MB** | **24.7x smaller** | ✓ exact |
-| **B2** `/resume` (60 sessions, 177.1 MB) | List time | 290.5 ms | **29.8 ms** | **9.7x faster** | ✓ exact |
-| **B3** TUI 10k-line chat × 60 streaming frames | Render time | 225.61 ms | **17.20 ms** | **13.1x faster** | ✓ exact |
-| **B4** Streaming Markdown (12 sections × 120 deltas) | Render / CPU | 75.48 / 161.67 ms | **36.46 / 44.74 ms** | **2.1x / 3.6x** | ✓ exact |
-| **B5** TUI ANSI, width, slice, and wrap hot paths | Loop time | 1,026.34 ms | **57.18 ms** | **17.9x faster** | ✓ exact |
-| **B6** `/tree` open + 20 nav steps (24,018 entries) | Total time | 73.7 ms | **28.0 ms** | **2.6x faster** | ✓ exact |
-| **B7** 25k-entry turn loop (100 turns + 500 footers) | Total time | 352.68 ms | **7.05 ms** | **50.0x faster** | ✓ exact |
-| **B8** Cold startup + on-demand highlight grammars¹ | Startup / JS heap | 331.6 ms / 36.9 MB | **238.3 ms / 26.7 MB** | **-28.1% / -27.6%** | ✓ exact |
-| **B9** Cold `cli.js --version` fast-path² | Median wall | 337.7 ms | **29.8 ms** | **11.3x faster** | ✓ exact |
-| **B10** `parseStreamingJson` (2,000 prefixes) | Total time | 205.66 ms | **38.19 ms** | **5.4x faster** | ✓ exact |
-| **B11** Streaming TS `highlight()` (200 snapshots) | Total time | 248.33 ms | **9.38 ms** | **26.5x faster** | ✓ exact |
-| **B12** `fuzzyFilter` (5k paths) + `generateDiffString` | Total time | 23.60 ms | **11.43 ms** | **2.1x faster** | ✓ exact |
+| **B2** `/resume` (60 sessions, 177.1 MB) | List time | 288.2 ms | **29.7 ms** | **9.7x faster** | ✓ exact |
+| **B3** TUI 10k-line chat × 60 streaming frames | Render time | 232.73 ms | **17.94 ms** | **13.0x faster** | ✓ exact |
+| **B4** Streaming Markdown (12 sections × 120 deltas) | Render / CPU | 74.16 / 161.46 ms | **38.92 / 47.35 ms** | **1.9x / 3.4x** | ✓ exact |
+| **B5** TUI ANSI, width, slice, and wrap hot paths | Loop time | 1,099.62 ms | **59.21 ms** | **18.6x faster** | ✓ exact |
+| **B6** `/tree` open + 20 nav steps (24,018 entries) | Total time | 77.3 ms | **31.5 ms** | **2.5x faster** | ✓ exact |
+| **B7** 25k-entry turn loop (100 turns + 500 footers) | Total time | 421.83 ms | **7.71 ms** | **54.7x faster** | ✓ exact |
+| **B8** Cold startup + on-demand highlight grammars¹ | Startup / JS heap | 361.2 ms / 36.8 MB | **261.1 ms / 26.8 MB** | **-27.7% / -27.2%** | ✓ exact |
+| **B9** Cold `cli.js --version` fast-path² | Median wall | 348.1 ms | **31.0 ms** | **11.2x faster** | ✓ exact |
+| **B10** `parseStreamingJson` (2,000 prefixes) | Total time | 232.72 ms | **41.23 ms** | **5.6x faster** | ✓ exact |
+| **B11** Streaming TS `highlight()` (200 snapshots) | Total time | 264.92 ms | **16.28 ms** | **16.3x faster** | ✓ exact |
+| **B12** `fuzzyFilter` (5k paths) + `generateDiffString` | Total time | 35.33 ms | **24.63 ms** | **1.4x faster** | ✓ exact |
 
 ¹ **B8** calls `DefaultResourceLoader.reload()` and `loadAllHighlightLanguages()`. Upstream eagerly loads all 191 `highlight.js` grammars into RAM at startup; this fork enables all 191 grammars for synchronous on-demand loading and verifies identical output for both an eager (`typescript`) and a deferred (`yaml`) grammar.
-² **B9** measures the `--version` fast-path before importing the agent graph (also ~32 ms on the bundled Node CLI `dist/bundle/cli.js`); full startup savings are shown in **B8** and the Standalone Binary table above.
+² **B9** measures the `--version` fast-path before importing the agent graph (the bundled Node CLI `dist/bundle/cli.js` takes the same fast path); full startup savings are shown in **B8** and the Standalone Binary table above.
+
+*Run conditions:* The machine was running other workloads during this run, so the timings are noisier than those of the idle-machine `v1.8.0` run (the `v1.8.0`-based fork against upstream `v1.8.0`: B1 436.0 → 121.6 ms, B7 352.68 → 7.05 ms, B11 248.33 → 9.38 ms, B12 23.60 → 11.43 ms). Most timings moved by less than 10%; B6, B7, and B10 by up to 20%; the fork's times for B11 and B12, short loops of 10 to 25 ms, roughly doubled. The memory figures differ by less than 1%.
 
 ### 3. Cross-Platform & Low-Memory Verification (Node.js Pure JS)
 
-Verified with identical SHA-256 hashes across macOS ARM64, Linux x86_64, and Linux ARM64 using 100% pure JavaScript (matching Nix and source installations):
+Verified with identical SHA-256 hashes across macOS ARM64, Linux x86_64, and Linux ARM64 using 100% pure JavaScript (matching Nix and source installations). Measured with the `v1.8.0`-based fork against upstream `v1.8.0`:
 
 | Hardware & OS (Node.js) | B1 Open 498 MB | B1 Post-GC RAM\* | B2 `/resume` 60s | B3 TUI 10k | B7 Turn Loop 25k |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -111,7 +122,7 @@ Verified with identical SHA-256 hashes across macOS ARM64, Linux x86_64, and Lin
 
 None of the standard installation methods (Standalone Binary, Nix, or Node.js source build) require Bun or a C compiler. If you run Pi directly from source under uncompiled Bun (`MIMALLOC_PURGE_DELAY=0`), you get the pure-JS Bun speeds below — and you can optionally compile [`packages/coding-agent/native/pi_fast.c`](packages/coding-agent/native/pi_fast.c) (build command in [`bench/README.md`](bench/README.md)) so `bun:ffi` accelerates large session opens and batch `/resume` scans (falling back transparently to pure JS otherwise).
 
-Measured on Apple M4 Max with Bun `1.4.5` (`MIMALLOC_PURGE_DELAY=0`) across all 12 workloads:
+Measured on Apple M4 Max with Bun `1.4.5` (`MIMALLOC_PURGE_DELAY=0`) across all 12 workloads, with the `v1.8.0`-based fork against upstream `v1.8.0`:
 
 | Workload | Metric | Upstream `v1.8.0` | Fork (`patlux/pi`) | Gain | Equiv. |
 | --- | --- | ---: | ---: | ---: | :---: |
@@ -148,7 +159,9 @@ Measured on Apple M4 Max with Bun `1.4.5` (`MIMALLOC_PURGE_DELAY=0`) across all 
 
 \* macOS: `phys_footprint`; Linux: post-`munmap()` `VmRSS` (while scanning, Linux `VmHWM` transiently includes the read-only file-backed `mmap()` page cache). On the 959 MB RAM VM, B1 open time is disk-I/O-bound because the 498.4 MB session exceeds free page cache.
 
-#### Verified SHA-256 Equivalence Hashes (Upstream `v1.8.0` === `patlux/pi`)
+#### Verified SHA-256 Equivalence Hashes (Upstream `v1.9.0` === `patlux/pi`)
+
+Hashes of the Node.js `v22.22.0` run. They are the hashes of the `v1.8.0` comparison except for B9, whose output is the version number. Under Bun `1.4.5`, B4 hashes to `95c90ad1fc356653` for upstream and fork alike; the other eleven hashes are the same as under Node.js.
 
 | Workload | SHA-256 prefix (16 hex) |
 | --- | --- |
@@ -160,7 +173,7 @@ Measured on Apple M4 Max with Bun `1.4.5` (`MIMALLOC_PURGE_DELAY=0`) across all 
 | **B6** `/tree` open + 20 navigation steps (24,018 entries) | `acc3411e6ebcb7c5` |
 | **B7** 25k-entry active turn loop (100 turns + 500 footers) | `2d0f435f57ff6ad9` |
 | **B8** Cold startup + on-demand highlight grammars (`typescript` + `yaml`) | `cfda3dbb64cb71e6` |
-| **B9** Cold `cli.js --version` output | `6754fcea32b88564` |
+| **B9** Cold `cli.js --version` output | `7717cbf90c63a3b0` |
 | **B10** `parseStreamingJson` (2,000 truncated prefixes) | `dc4de6efd7559f59` |
 | **B11** Streaming TypeScript `highlight()` (200 snapshots) | `aa2f90472304bb4d` |
 | **B12** `fuzzyFilter` (5k paths) + `generateDiffString` (25 diffs) | `3d79989942b1656b` |
@@ -215,7 +228,9 @@ See [FORK.md](FORK.md) for the full technical breakdown and file-by-file invento
 - `SessionManager.list()` (`/resume`) scans session files with a per-worker reused 512 KiB `Buffer` scanner instead of decoding and JSON-parsing every historical tool payload, and fixes a `readline` line-splitting edge case on `U+2028`. Under uncompiled Bun, an optional C99/pthreads native scanner ([`pi_fast.c`](packages/coding-agent/native/pi_fast.c)) accelerates large session opens and batch `/resume` scans via `bun:ffi` with a 100%-identical pure-JS fallback.
 - Unchanged scrollback lines cascade via `unchangedPrefixLines` metadata so `TuiMainScreen.doRender()` runs in O(viewport) with in-place `previousLines` updates and skips full-history Kitty scans. Streaming Markdown freezes completed top-level blocks and caches code lines via `WeakRef`; TUI width, truncation, wrapping, and `fuzzyFilter` use single-pass allocation-free fast paths.
 - Streaming syntax highlighting uses incremental line checkpoints with cached theme formatters and zero-regex HTML rendering; `parseStreamingJson()` uses a zero-alloc state machine; `generateDiffString()` uses a fast Myers diff; `buildSessionProjection()`, `detectCacheMissReverse()`, `FooterComponent`, and `TreeSelectorComponent` avoid full-history walks.
-- Startup fast-paths `--version` before importing the agent module graph, replaces `ajv` startup overhead with a zero-dependency theme validator, lazily wires Bun extension host modules via `Bun.plugin`, and loads all 191 `highlight.js` grammars, `lovely-mermaid`, `semver`, `export-html`, and `bug-report` on demand across Node, Bun, and standalone binaries.
+- Startup fast-paths `--version` before importing the agent module graph, replaces `ajv` startup overhead with a zero-dependency theme validator, lazily wires Bun extension host modules via `Bun.plugin`, and loads all 191 `highlight.js` grammars, `lovely-mermaid`, `semver`, `export-html`, and `bug-report` on demand across Node, Bun, and standalone binaries. Where single grammar files can be resolved, the grammars are enabled before the first render, so resuming a session renders the chat once instead of twice.
+- A session that was never compacted keeps only the newest 64 entries of its active branch hydrated; older tool results, images, and thinking blocks become disk-backed lazy entries, and tool rows render from the persisted message instead of holding a copy.
+- An idle session releases memory in two steps, 15 seconds and two minutes after startup, a session switch, or a finished run: first the image and cold-entry read caches, then older active entries and the render caches of off-screen chat components, which rebuild on their next render. A working indicator hidden behind a dialog stops its 80 ms timer until the editor returns.
 
 ## Permissions & containerization
 

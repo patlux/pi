@@ -32,7 +32,7 @@ body:
     attributes:
       label: Environment
       description: Release tag / commit, install method (standalone binary, Nix, source), OS, and Node/Bun version.
-      placeholder: e.g. v1.8.0-perf.1, darwin-arm64 binary, macOS 15.4
+      placeholder: e.g. v1.9.0-perf.1, darwin-arm64 binary, macOS 15.4
     validations:
       required: true
 
