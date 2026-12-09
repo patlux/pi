@@ -5,6 +5,7 @@ import { clearImageCache, Image, setImageTranscoder } from "../src/components/im
 import { Markdown } from "../src/components/markdown.ts";
 import { Spacer } from "../src/components/spacer.ts";
 import { Text } from "../src/components/text.ts";
+import { fuzzyFilter, fuzzyMatch } from "../src/fuzzy.ts";
 import { resetCapabilitiesCache, setCapabilities, setCellDimensions } from "../src/terminal-image.ts";
 import { Container, getChildLinesPrefixMeta, isImmutableChildLines } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
@@ -456,5 +457,128 @@ describe("TUI chat performance", () => {
 		md.render(50);
 		assert.strictEqual(highlightCalls, 2);
 		assert.ok(r1.length > 0);
+	});
+
+	it("fuzzyFilter orders penalized matches exactly like the reference algorithm", () => {
+		interface Item {
+			text: string;
+			penalty: number;
+		}
+
+		// The straightforward algorithm: score every token in order, add the penalty, stable-sort by score.
+		function referenceFilter(
+			items: Item[],
+			query: string,
+			calls: string[],
+			getPenalty?: (item: Item) => number,
+		): Item[] {
+			if (!query.trim()) return items;
+			const tokens = query
+				.trim()
+				.split(/[\s/]+/)
+				.filter((token) => token.length > 0);
+			if (tokens.length === 0) return items;
+			const results: { item: Item; totalScore: number }[] = [];
+			for (const item of items) {
+				calls.push(`text:${item.text}`);
+				let totalScore = 0;
+				let allMatch = true;
+				for (const token of tokens) {
+					const match = fuzzyMatch(token, item.text);
+					if (!match.matches) {
+						allMatch = false;
+						break;
+					}
+					totalScore += match.score;
+				}
+				if (!allMatch) continue;
+				if (getPenalty) {
+					calls.push(`penalty:${item.text}`);
+					totalScore += getPenalty(item);
+				}
+				results.push({ item, totalScore });
+			}
+			results.sort((a, b) => a.totalScore - b.totalScore);
+			return results.map((result) => result.item);
+		}
+
+		const providers = ["openrouter", "anthropic", "github-copilot", "opencode-go", "llama"];
+		const families = ["claude-opus-5", "gpt-6.1-terra", "qwen3.8-27b", "kimi-k3", "Gemini-3 Pro"];
+		const penalties = [0, 40, -3.5, 20, Number.POSITIVE_INFINITY, 0.1, Number.NaN, Number.NEGATIVE_INFINITY];
+		const items: Item[] = [];
+		for (let i = 0; i < 160; i++) {
+			const provider = providers[i % providers.length];
+			const family = families[(i * 7) % families.length];
+			items.push({ text: `${provider} ${provider}/${family}-${i % 13}`, penalty: (i * 37) % 50 });
+		}
+
+		const queries = ["opus", "3b", "qwen", "k3", "open opus", "claude 5", "gpt terra 6", "go/kimi k3 1", "zzz", " "];
+		const penaltyKinds: Array<((item: Item, index: number) => number) | undefined> = [
+			undefined,
+			(item) => item.penalty,
+			// Every tenth match gets a special value: an infinity or NaN must not change which path sorts.
+			(item, index) =>
+				index % 10 === 9 ? (penalties[Math.floor(index / 10) % penalties.length] ?? 0) : item.penalty,
+		];
+
+		for (const query of queries) {
+			for (const penaltyKind of penaltyKinds) {
+				let expectedIndex = 0;
+				let actualIndex = 0;
+				const expectedCalls: string[] = [];
+				const actualCalls: string[] = [];
+				const expected = referenceFilter(
+					items,
+					query,
+					expectedCalls,
+					penaltyKind ? (item) => penaltyKind(item, expectedIndex++) : undefined,
+				);
+				const actual = fuzzyFilter(
+					items,
+					query,
+					(item) => {
+						actualCalls.push(`text:${item.text}`);
+						return item.text;
+					},
+					penaltyKind
+						? (item) => {
+								actualCalls.push(`penalty:${item.text}`);
+								return penaltyKind(item, actualIndex++);
+							}
+						: undefined,
+				);
+				const label = `query ${JSON.stringify(query)}`;
+				assert.deepStrictEqual(
+					actual.map((item) => item.text),
+					expected.map((item) => item.text),
+					label,
+				);
+				// The penalty is read once per match, after that item's text and before the next item's.
+				assert.deepStrictEqual(actualCalls, expectedCalls, label);
+			}
+		}
+
+		// The filter uses NaN internally for "no match", so a NaN penalty must neither drop the item nor take
+		// the "already sorted" shortcut: a NaN comparison leaves the order to the engine's sort (V8 keeps
+		// these sequences, JavaScriptCore moves items), and the reference sorts in the same engine.
+		const nan = Number.NaN;
+		for (const sequence of [
+			[5, nan, 3, nan, 1],
+			[nan, 2, nan, 1, nan, 0],
+			[1, nan, nan, 0, nan, -1, 4],
+		]) {
+			const sameText = sequence.map((penalty) => ({ text: "claude-opus", penalty }));
+			const expected = referenceFilter(sameText, "opus", [], (item) => item.penalty);
+			const actual = fuzzyFilter(
+				sameText,
+				"opus",
+				(item) => item.text,
+				(item) => item.penalty,
+			);
+			assert.strictEqual(actual.length, expected.length);
+			for (let i = 0; i < expected.length; i++) {
+				assert.strictEqual(actual[i], expected[i], `penalties ${sequence.join(",")} at ${i}`);
+			}
+		}
 	});
 });
