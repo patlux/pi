@@ -1370,6 +1370,8 @@ function isStandaloneOrBreakOrEmojiAt(str: string, pos: number, len: number): bo
 function isFastWrapUnit(code: number): boolean {
 	if (code >= 0x20 && code <= 0x7e) return true;
 	if (code >= 0xa1 && code <= 0x2ff) return code !== 0xad;
+	// Greek and Cyrillic, without the Cyrillic combining marks U+0483..U+0489 (see isStandaloneGraphemeUnit).
+	if (code >= 0x370 && code <= 0x52f) return code < 0x483 || code > 0x489;
 	if (code >= 0x2010 && code <= 0x2bff) {
 		return (
 			!(code >= 0x2028 && code <= 0x202f) &&
