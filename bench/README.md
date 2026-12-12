@@ -44,7 +44,7 @@ npm run bench:pty
 | **B13** | Uncompacted active session (`120 MB`, 0 compactions) | Older-active entry dehydration (`dehydrateOlderActiveEntries`), persisted `ToolExecutionComponent` binding, post-GC heap, lossless rehydration |
 | **B14** | Idle memory reclamation & bounded `pngCache` | `releaseIdleCaches()`, `dehydrateOlderActiveEntries(32)`, off-screen `evictRenderCache()`, 16-entry/16 MiB `pngCache` eviction, bit-exact re-render |
 | **B15** | 50k-line TUI render & V8 allocation churn | `loader` / `editor` / `stream` scenarios on 50k lines: clean `ms/frame` + V8 `HeapProfiler.startSampling` `KiB/frame` (proves double-buffered frame reuse) |
-| **B16** | Realistic startup (100 skills + 3 themes) + lazy-load guard | Fast frontmatter, 4 KiB head-only skill reads, zero-dep theme validator, Mermaid fast-exit, and `module.registerHooks` check that `yaml`, `semver`, `diff`, `ajv`, `lovely-mermaid`, and deferred `highlight.js` grammars stay unloaded |
+| **B16** | Realistic startup (100 skills + 3 themes) + lazy-load guard | Fast frontmatter, 4 KiB head-only skill reads, zero-dep theme validator, Mermaid fast-exit, and `module.registerHooks` check that `yaml`, `semver`, `diff`, `ajv`, `undici`, `typebox`, `lovely-mermaid`, and deferred `highlight.js` grammars stay unloaded |
 
 ## Two-tier validation gates (`bench/budgets.json` + `bench/gates.mjs`)
 

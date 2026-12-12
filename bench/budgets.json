@@ -134,7 +134,7 @@
 			"metric": "forbiddenCount",
 			"max": 0,
 			"skipIfNull": true,
-			"reason": "yaml, semver, diff, ajv, lovely-mermaid, and deferred highlight grammars must stay lazy on startup"
+			"reason": "yaml, semver, diff, ajv, undici, typebox, lovely-mermaid, and deferred highlight grammars must stay lazy on startup"
 		}
 	],
 	"relative": [

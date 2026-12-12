@@ -101,7 +101,109 @@ const bundleHostModulesPlugin = {
 	},
 };
 
-function commonBuildOptions() {
+function toSingleQuotedJsString(text) {
+	// JSON strings are full of double quotes (`"`). Using a single-quoted JS string literal avoids
+	// backslash-escaping every JSON key/value quote (~200 KB smaller across provider catalogs).
+	return `'${text
+		.replaceAll("\\", "\\\\")
+		.replaceAll("'", "\\'")
+		.replaceAll("\n", "\\n")
+		.replaceAll("\r", "\\r")
+		.replaceAll("\u2028", "\\u2028")
+		.replaceAll("\u2029", "\\u2029")}'`;
+}
+
+const jsonParseProviderDataPlugin = {
+	name: "json-parse-provider-data",
+	setup(build) {
+		// V8 and JSC parse JSON.parse('...') ~2x faster than equivalent JS object literals
+		// (~1.1 MiB of static model catalog data across 44 providers).
+		build.onLoad({ filter: /[\\/]packages[\\/]ai[\\/]dist[\\/]providers[\\/]data[\\/][^/\\]+\.json$/ }, (args) => {
+			const raw = readFileSync(args.path, "utf8");
+			const compact = JSON.stringify(JSON.parse(raw));
+			return {
+				contents: `export default JSON.parse(${toSingleQuotedJsString(compact)});`,
+				loader: "js",
+			};
+		});
+	},
+};
+
+const EAGER_HIGHLIGHT_LANGUAGES = [
+	"python",
+	"java",
+	"go",
+	"javascript",
+	"json",
+	"cpp",
+	"typescript",
+	"php",
+	"ruby",
+	"c",
+	"csharp",
+	"nix",
+	"bash",
+	"rust",
+	"scala",
+	"kotlin",
+	"swift",
+	"dart",
+	"groovy",
+	"perl",
+	"lua",
+];
+
+// Keep heavy synchronous lazy-loaded libraries (lovely-mermaid ~113 KB, highlight.js core + 22
+// languages ~109 KB) out of the eager startup chunks in the code-split bundle by redirecting their
+// CJS loader thunks to sibling lazy CJS bundles emitted beside the chunks.
+const lazySyncLoadersPlugin = {
+	name: "lazy-sync-bundle-loaders",
+	setup(build) {
+		build.onLoad({ filter: /[\\/]mermaid-loader\.cjs$/ }, () => ({
+			contents: `
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+let mermaidMod;
+
+export function loadLovelyMermaid() {
+	mermaidMod ??= require("./lovely-mermaid-bundle.cjs").loadLovelyMermaid();
+	return mermaidMod;
+}
+`,
+			loader: "js",
+		}));
+		build.onLoad({ filter: /[\\/]syntax-highlight-loaders\.cjs$/ }, () => {
+			const loaderEntries = EAGER_HIGHLIGHT_LANGUAGES.map(
+				(lang) => `\t${JSON.stringify(lang)}: () => loadHljsBundle().EAGER_LANGUAGE_LOADERS[${JSON.stringify(lang)}](),`,
+			).join("\n");
+			return {
+				contents: `
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+let hljsBundle;
+
+function loadHljsBundle() {
+	hljsBundle ??= require("./syntax-highlight-eager.cjs");
+	return hljsBundle;
+}
+
+export function loadHljsCore() {
+	return loadHljsBundle().loadHljsCore();
+}
+
+export const EAGER_LANGUAGE_LOADERS = {
+${loaderEntries}
+};
+`,
+				loader: "js",
+			};
+		});
+	},
+};
+
+function commonBuildOptions(extraPlugins = []) {
 	return {
 		absWorkingDir: repoRoot,
 		banner,
@@ -119,7 +221,13 @@ function commonBuildOptions() {
 		// package replaces it with a synchronous lazy require so jiti loads only
 		// when importing an extension; Babel remains deferred until a cache miss
 		// needs transformation.
-		plugins: [lazyJitiPlugin, httpsProxyAgentNamedExportPlugin, bundleHostModulesPlugin],
+		plugins: [
+			lazyJitiPlugin,
+			httpsProxyAgentNamedExportPlugin,
+			bundleHostModulesPlugin,
+			jsonParseProviderDataPlugin,
+			...extraPlugins,
+		],
 		sourcemap: false,
 		target: "node22.19",
 		// Do not apply the monorepo's source-oriented path aliases while bundling
@@ -181,7 +289,7 @@ rmSync(bundleDir, { force: true, recursive: true });
 mkdirSync(bundleDir, { recursive: true });
 
 const mainResult = await build({
-	...commonBuildOptions(),
+	...commonBuildOptions([lazySyncLoadersPlugin]),
 	entryNames: "[name]",
 	entryPoints: {
 		"cli-runtime": join(codingAgentDistDir, "cli.js"),
@@ -245,6 +353,46 @@ const lazyResult = await build({
 	splitting: false,
 });
 
+// Verify that mermaid-loader and syntax-highlight-loaders live in the same chunk directory
+// where we emit their sibling lazy CJS bundles.
+const mermaidOutput = findContainingOutput(
+	mainResult.metafile,
+	"packages/coding-agent/dist/modes/interactive/components/mermaid.js",
+);
+const syntaxHighlightOutput = findContainingOutput(
+	mainResult.metafile,
+	"packages/coding-agent/dist/utils/syntax-highlight.js",
+);
+if (dirname(mermaidOutput) !== dirname(bedrockLoaderOutput)) {
+	throw new Error("Mermaid loader and lazy bundle directory mismatch");
+}
+if (dirname(syntaxHighlightOutput) !== dirname(bedrockLoaderOutput)) {
+	throw new Error("Syntax highlight loader and lazy bundle directory mismatch");
+}
+
+const lazySyncCjsResult = await build({
+	absWorkingDir: repoRoot,
+	bundle: true,
+	entryNames: "[name]",
+	entryPoints: {
+		"lovely-mermaid-bundle": join(codingAgentDistDir, "modes", "interactive", "components", "mermaid-loader.cjs"),
+		"syntax-highlight-eager": join(codingAgentDistDir, "utils", "syntax-highlight-loaders.cjs"),
+	},
+	format: "cjs",
+	legalComments: "none",
+	logLevel: "warning",
+	metafile: true,
+	minifySyntax: true,
+	minifyWhitespace: true,
+	outExtension: { ".js": ".cjs" },
+	outdir: dirname(bedrockLoaderOutput),
+	platform: "node",
+	sourcemap: false,
+	splitting: false,
+	target: "node22.19",
+	tsconfigRaw: { compilerOptions: {} },
+});
+
 // getCodemodeWorkerSpecifier() in config.ts spawns the codemode worker from an in-memory data: URL
 // so codemode survives an update that replaces or deletes the install (#10439). A data: URL module
 // has no file location, so the worker must not use the createRequire(import.meta.url) banner,
@@ -278,7 +426,7 @@ if (dirname(configOutput) !== dirname(bedrockLoaderOutput)) {
 	throw new Error("config.ts and the codemode worker were emitted into different directories");
 }
 
-const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
+const metafiles = [mainResult.metafile, lazyResult.metafile, lazySyncCjsResult.metafile, codemodeWorkerResult.metafile];
 validateExternalImports(metafiles);
 const cliLauncher = `#!/usr/bin/env node
 import { createRequire, enableCompileCache } from "node:module";

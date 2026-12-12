@@ -1289,6 +1289,8 @@ async function runWorker(rootArg, workload, fixturesJson) {
 				{ name: "semver", re: /\/node_modules\/semver\// },
 				{ name: "diff", re: /\/node_modules\/diff\// },
 				{ name: "ajv", re: /\/node_modules\/ajv\// },
+				{ name: "undici", re: /\/node_modules\/undici\// },
+				{ name: "typebox", re: /\/node_modules\/typebox\// },
 				{ name: "lovely-mermaid", re: /\/node_modules\/lovely-mermaid\// },
 				{ name: "hljs-yaml-eager", re: /\/node_modules\/highlight\.js\/lib\/languages\/yaml\./ },
 			];
