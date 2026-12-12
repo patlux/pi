@@ -28,7 +28,7 @@ import type { CodemodeJsonSchema, CodemodeTool } from "@earendil-works/pi-codemo
 import { describeToolOutput, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
 import { CODEMODE_DESCRIPTION, codemodeSection, type DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
 import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
-import { type Static, Type } from "typebox";
+import { obj, type Static, str } from "@earendil-works/pi-schema";
 import { getDocsPath } from "../../config.ts";
 import type {
 	PendingNamespace,
@@ -93,11 +93,14 @@ export interface CodemodeToolOptions {
 
 const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };
 
-export const codemodeSchema = Type.Object({
-	code: Type.String({
-		description: "Raw JavaScript source.",
-	}),
-});
+export const codemodeSchema = obj(
+	{
+		code: str({
+			description: "Raw JavaScript source.",
+		}),
+	},
+	{ open: true },
+);
 
 export type CodemodeToolInput = Static<typeof codemodeSchema>;
 

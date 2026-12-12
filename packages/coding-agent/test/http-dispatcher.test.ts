@@ -4,6 +4,7 @@ import tls from "node:tls";
 import * as undici from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyHttpProxySettings, configureHttpDispatcher } from "../src/core/http-dispatcher.ts";
+import { configureHttpDispatcherLazy } from "../src/core/http-dispatcher-lazy.ts";
 
 const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY"] as const;
 const DISPATCHER_PROXY_ENV_KEYS = [...PROXY_ENV_KEYS, "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"] as const;
@@ -167,5 +168,17 @@ describe("http dispatcher", () => {
 		);
 		expect(connectSpy.mock.calls[0]?.[0]).not.toHaveProperty("autoSelectFamily");
 		expect(net.getDefaultAutoSelectFamilyAttemptTimeout()).toBe(originalAttemptTimeoutMs);
+	});
+
+	it("validates timeout synchronously and preserves deliberate fetch overrides when configured lazily", () => {
+		expect(() => configureHttpDispatcherLazy(-1)).toThrow("Invalid HTTP idle timeout");
+
+		const customFetch: typeof globalThis.fetch = async () => {
+			throw new Error("custom fetch override");
+		};
+		globalThis.fetch = customFetch;
+
+		configureHttpDispatcherLazy(30_000);
+		expect(globalThis.fetch).toBe(customFetch);
 	});
 });

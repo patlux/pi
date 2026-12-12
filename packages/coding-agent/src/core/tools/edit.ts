@@ -1,6 +1,6 @@
+import { arr, obj, type Static, str } from "@earendil-works/pi-schema";
 import { constants } from "fs";
 import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
-import { type Static, Type } from "typebox";
 import { splitBom } from "../../utils/text.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import {
@@ -15,26 +15,26 @@ import { resolveToCwd } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
-const replaceEditSchema = Type.Object(
+const replaceEditSchema = obj(
 	{
-		oldText: Type.String({
+		oldText: str({
 			description:
 				"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
 		}),
-		newText: Type.String({ description: "Replacement text for this targeted edit." }),
+		newText: str({ description: "Replacement text for this targeted edit." }),
 	},
-	{},
+	{ open: true },
 );
 
-const editSchema = Type.Object(
+const editSchema = obj(
 	{
-		path: Type.String({ description: "Path to the file to edit (relative or absolute)" }),
-		edits: Type.Array(replaceEditSchema, {
+		path: str({ description: "Path to the file to edit (relative or absolute)" }),
+		edits: arr(replaceEditSchema, {
 			description:
 				"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
 		}),
 	},
-	{},
+	{ open: true },
 );
 
 export const editToolSystemPromptContribution = {

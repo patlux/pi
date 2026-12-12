@@ -1,7 +1,18 @@
 import { type SpawnSyncReturns, spawnSync } from "child_process";
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "fs";
+import {
+	accessSync,
+	chmodSync,
+	createWriteStream,
+	existsSync,
+	constants as fsConstants,
+	mkdirSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	statSync,
+} from "fs";
 import { arch, platform } from "os";
-import { join } from "path";
+import { delimiter, join } from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
 import { getBinDir, VERSION } from "../config.ts";
@@ -56,8 +67,34 @@ const TOOLS: Record<string, ToolConfig> = {
 	},
 };
 
-// Check if a command exists in PATH by trying to run it
+function isExecutableFile(filePath: string): boolean {
+	if (!existsSync(filePath)) return false;
+	try {
+		if (!statSync(filePath).isFile()) return false;
+		accessSync(filePath, fsConstants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Check if a command exists in PATH.
+// On POSIX, scan PATH directly instead of spawning `<cmd> --version` synchronously on startup.
 function commandExists(cmd: string): boolean {
+	if (platform() !== "win32") {
+		if (cmd.includes("/")) {
+			return isExecutableFile(cmd);
+		}
+		const pathEnv = process.env.PATH;
+		if (!pathEnv) return false;
+		for (const dir of pathEnv.split(delimiter)) {
+			if (!dir) continue;
+			if (isExecutableFile(join(dir, cmd))) {
+				return true;
+			}
+		}
+		return false;
+	}
 	try {
 		const result = spawnSync(cmd, ["--version"], { stdio: "pipe" });
 		// Check for ENOENT error (command not found)

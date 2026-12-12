@@ -1,8 +1,8 @@
 import { createInterface } from "node:readline";
+import { num, obj, opt, type Static, str } from "@earendil-works/pi-schema";
 import { spawn } from "child_process";
 import { Minimatch } from "minimatch";
 import path from "path";
-import { type Static, Type } from "typebox";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
@@ -23,14 +23,17 @@ export function relativizeFindResultPath(
 	return hadTrailingSeparator && !posixPath.endsWith("/") ? `${posixPath}/` : posixPath;
 }
 
-const findSchema = Type.Object({
-	pattern: Type.String({
-		description:
-			"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
-	}),
-	path: Type.Optional(Type.String({ description: "Directory to search in (default: current directory)" })),
-	limit: Type.Optional(Type.Number({ description: "Maximum number of results (default: 1000)" })),
-});
+const findSchema = obj(
+	{
+		pattern: str({
+			description:
+				"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
+		}),
+		path: opt(str({ description: "Directory to search in (default: current directory)" })),
+		limit: opt(num({ description: "Maximum number of results (default: 1000)" })),
+	},
+	{ open: true },
+);
 
 export const findToolSystemPromptContribution = {
 	snippet: "Find files by glob pattern (respects .gitignore)",

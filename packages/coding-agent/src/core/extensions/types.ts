@@ -42,6 +42,7 @@ import type {
 	TranscriptContext,
 	Usage,
 } from "@earendil-works/pi-ai";
+import type { Static as PiSchemaStatic } from "@earendil-works/pi-schema";
 import type {
 	AutocompleteItem,
 	AutocompleteProvider,
@@ -55,7 +56,12 @@ import type {
 	ProgramStatus,
 	TUI,
 } from "@earendil-works/pi-tui";
-import type { Static, TSchema } from "typebox";
+import type { TSchema, Static as TypeBoxStatic } from "typebox";
+
+type Static<TParams extends TSchema> = TParams extends { readonly "~kind": unknown } | { readonly "~unsafe": unknown }
+	? TypeBoxStatic<TParams>
+	: PiSchemaStatic<TParams>;
+
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { BashResult } from "../bash-executor.ts";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";

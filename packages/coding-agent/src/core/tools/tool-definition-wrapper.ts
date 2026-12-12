@@ -1,6 +1,11 @@
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
-import type { Static, TSchema } from "typebox";
+import type { Static as PiSchemaStatic } from "@earendil-works/pi-schema";
+import type { TSchema, Static as TypeBoxStatic } from "typebox";
 import type { ExtensionToolContext, ToolDefinition } from "../extensions/types.ts";
+
+type Static<TParams extends TSchema> = TParams extends { readonly "~kind": unknown } | { readonly "~unsafe": unknown }
+	? TypeBoxStatic<TParams>
+	: PiSchemaStatic<TParams>;
 
 /**
  * An `AgentTool` with a TypeBox parameter schema whose `execute` and `prepareArguments` are typed by TypeBox's

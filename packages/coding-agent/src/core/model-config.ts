@@ -1,160 +1,141 @@
 /** Immutable, credential-blind models.json snapshot. */
 
 import { readFile } from "node:fs/promises";
-import { type Static, Type } from "typebox";
-import type { Compile } from "typebox/compile";
-import type { TLocalizedValidationError } from "typebox/error";
-import { stripJsonComments } from "../utils/json.ts";
-import { normalizePath } from "../utils/paths.ts";
-import { stripBom } from "../utils/text.ts";
+import { ProviderCompatSchema } from "@earendil-works/pi-ai/providers/compat-schema";
 import {
 	ModelCostSchema,
 	ModelInputLimitsSchema,
 	ModelInputModalitySchema,
 	ModelPromptCacheSchema,
-	PartialModelCostSchema,
-	ProviderCompatSchema,
 	ThinkingLevelMapSchema,
-} from "./pi-ai-schemas.ts";
+} from "@earendil-works/pi-ai/providers/model-schema";
+import {
+	arr,
+	bool,
+	compile,
+	lit,
+	map,
+	num,
+	obj,
+	opt,
+	type Schema,
+	str,
+	unknown,
+	unsafe,
+	type ValidationError,
+	type Validator,
+} from "@earendil-works/pi-schema";
+import { stripJsonComments } from "../utils/json.ts";
+import { normalizePath } from "../utils/paths.ts";
+import { stripBom } from "../utils/text.ts";
+import type { ModelsJsonProvider } from "./model-config-schema.ts";
 
-const SamplingParamsSchema = Type.Record(Type.String(), Type.Unknown());
-const SamplingParamsByThinkingLevelSchema = Type.Object(
-	{
-		off: Type.Optional(SamplingParamsSchema),
-		minimal: Type.Optional(SamplingParamsSchema),
-		low: Type.Optional(SamplingParamsSchema),
-		medium: Type.Optional(SamplingParamsSchema),
-		high: Type.Optional(SamplingParamsSchema),
-		xhigh: Type.Optional(SamplingParamsSchema),
-		max: Type.Optional(SamplingParamsSchema),
-	},
-	{ description: "samplingParams per thinking level, merged over samplingParams." },
-);
+export type { ModelsJsonModel, ModelsJsonModelOverride, ModelsJsonProvider } from "./model-config-schema.ts";
 
-const SamplingParamsFieldSchema = Type.Record(Type.String(), Type.Unknown(), {
-	description: "Fields merged into every request body. Applies only to OpenAI-compatible APIs.",
-});
-const HeadersSchema = Type.Record(Type.String(), Type.String(), {
-	description: "Request headers. Values resolve like apiKey.",
-});
+interface ValidatedModelsConfig {
+	$schema?: string;
+	providers: Record<string, ModelsJsonProvider>;
+}
 
-/** Model fields shared by models entries and modelOverrides entries. Defaults apply only to models entries. */
-const ModelFieldDescriptions = {
-	name: "Display name, also matched by --model patterns.",
-	reasoning: "Whether the model supports thinking.",
-	contextWindow: "Context window in tokens.",
-	maxTokens: "Maximum output tokens.",
-} as const;
+function withoutRequired(schema: object): Schema<unknown> {
+	const copy: Record<string, unknown> = { ...schema };
+	delete copy.required;
+	return unsafe<unknown>(copy);
+}
 
-const ModelDefinitionSchema = Type.Object({
-	id: Type.String({ minLength: 1, description: "Model ID sent to the API." }),
-	name: Type.Optional(Type.String({ minLength: 1, description: ModelFieldDescriptions.name })),
-	api: Type.Optional(Type.String({ minLength: 1, description: "Overrides the provider api." })),
-	baseUrl: Type.Optional(Type.String({ minLength: 1, description: "Overrides the provider baseUrl." })),
-	reasoning: Type.Optional(Type.Boolean({ default: false, description: ModelFieldDescriptions.reasoning })),
-	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
-	input: Type.Optional(Type.Array(ModelInputModalitySchema, { default: ["text"] })),
-	inputLimits: Type.Optional(ModelInputLimitsSchema),
-	cost: Type.Optional(ModelCostSchema),
-	promptCache: Type.Optional(ModelPromptCacheSchema),
-	contextWindow: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, default: 128000, description: ModelFieldDescriptions.contextWindow }),
-	),
-	maxTokens: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, default: 16384, description: ModelFieldDescriptions.maxTokens }),
-	),
-	samplingParams: Type.Optional(SamplingParamsFieldSchema),
-	samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
-	headers: Type.Optional(HeadersSchema),
-	compat: Type.Optional(ProviderCompatSchema),
-});
+let validateModelsConfig: Validator<ValidatedModelsConfig> | undefined;
 
-const ModelOverrideSchema = Type.Object({
-	name: Type.Optional(Type.String({ minLength: 1, description: ModelFieldDescriptions.name })),
-	reasoning: Type.Optional(Type.Boolean({ description: ModelFieldDescriptions.reasoning })),
-	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
-	input: Type.Optional(Type.Array(ModelInputModalitySchema)),
-	inputLimits: Type.Optional(ModelInputLimitsSchema),
-	cost: Type.Optional(PartialModelCostSchema),
-	promptCache: Type.Optional(ModelPromptCacheSchema),
-	contextWindow: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.contextWindow }),
-	),
-	maxTokens: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.maxTokens })),
-	samplingParams: Type.Optional(SamplingParamsFieldSchema),
-	samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
-	headers: Type.Optional(HeadersSchema),
-	compat: Type.Optional(ProviderCompatSchema),
-});
-
-const ProviderConfigSchema = Type.Object({
-	name: Type.Optional(Type.String({ minLength: 1, description: "Display name." })),
-	baseUrl: Type.Optional(
-		Type.String({ minLength: 1, description: "API base URL. Also applies to the provider's built-in models." }),
-	),
-	apiKey: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: 'Literal key, "$NAME" environment interpolation, or "!command" output.',
-		}),
-	),
-	api: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description:
-				'API for the provider\'s models, such as "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai".',
-		}),
-	),
-	oauth: Type.Optional(Type.Literal("radius", { description: "OAuth login flow. Requires baseUrl." })),
-	headers: Type.Optional(HeadersSchema),
-	compat: Type.Optional(ProviderCompatSchema),
-	authHeader: Type.Optional(
-		Type.Boolean({ default: false, description: "Whether to send the resolved API key as Authorization: Bearer." }),
-	),
-	models: Type.Optional(Type.Array(ModelDefinitionSchema)),
-	modelOverrides: Type.Optional(Type.Record(Type.String(), ModelOverrideSchema)),
-});
-
-const ModelsConfigProperties = {
-	providers: Type.Record(Type.String(), ProviderConfigSchema),
-};
-
-export const ModelsConfigSchema = Type.Object({
-	$schema: Type.Optional(Type.String()),
-	...ModelsConfigProperties,
-});
-
-/** Entry schemas rendered into docs/models-configuration.md. */
-export const ModelsJsonSchemas = {
-	provider: ProviderConfigSchema,
-	model: ModelDefinitionSchema,
-	modelOverride: ModelOverrideSchema,
-};
-
-let validateModelsConfig: ReturnType<typeof Compile<typeof ModelsConfigSchema>> | undefined;
-
-async function getValidateModelsConfig(): Promise<ReturnType<typeof Compile<typeof ModelsConfigSchema>>> {
+function getValidateModelsConfig(): Validator<ValidatedModelsConfig> {
 	if (!validateModelsConfig) {
-		const { Compile: compileSchema } = await import("typebox/compile");
-		validateModelsConfig = compileSchema(ModelsConfigSchema);
+		const samplingParamsSchema = map(unknown());
+		const samplingParamsByThinkingLevelSchema = obj(
+			{
+				off: opt(samplingParamsSchema),
+				minimal: opt(samplingParamsSchema),
+				low: opt(samplingParamsSchema),
+				medium: opt(samplingParamsSchema),
+				high: opt(samplingParamsSchema),
+				xhigh: opt(samplingParamsSchema),
+				max: opt(samplingParamsSchema),
+			},
+			{ open: true },
+		);
+		const headersSchema = map(str());
+		const partialModelCostSchema = withoutRequired(ModelCostSchema);
+
+		const modelDefinitionSchema = obj(
+			{
+				id: str({ minLength: 1 }),
+				name: opt(str({ minLength: 1 })),
+				api: opt(str({ minLength: 1 })),
+				baseUrl: opt(str({ minLength: 1 })),
+				reasoning: opt(bool()),
+				thinkingLevelMap: opt(ThinkingLevelMapSchema),
+				input: opt(arr(ModelInputModalitySchema)),
+				inputLimits: opt(ModelInputLimitsSchema),
+				cost: opt(ModelCostSchema),
+				promptCache: opt(ModelPromptCacheSchema),
+				contextWindow: opt(num({ exclusiveMinimum: 0 })),
+				maxTokens: opt(num({ exclusiveMinimum: 0 })),
+				samplingParams: opt(samplingParamsSchema),
+				samplingParamsByThinkingLevel: opt(samplingParamsByThinkingLevelSchema),
+				headers: opt(headersSchema),
+				compat: opt(ProviderCompatSchema),
+			},
+			{ open: true },
+		);
+
+		const modelOverrideSchema = obj(
+			{
+				name: opt(str({ minLength: 1 })),
+				reasoning: opt(bool()),
+				thinkingLevelMap: opt(ThinkingLevelMapSchema),
+				input: opt(arr(ModelInputModalitySchema)),
+				inputLimits: opt(ModelInputLimitsSchema),
+				cost: opt(partialModelCostSchema),
+				promptCache: opt(ModelPromptCacheSchema),
+				contextWindow: opt(num({ exclusiveMinimum: 0 })),
+				maxTokens: opt(num({ exclusiveMinimum: 0 })),
+				samplingParams: opt(samplingParamsSchema),
+				samplingParamsByThinkingLevel: opt(samplingParamsByThinkingLevelSchema),
+				headers: opt(headersSchema),
+				compat: opt(ProviderCompatSchema),
+			},
+			{ open: true },
+		);
+
+		const providerConfigSchema = obj(
+			{
+				name: opt(str({ minLength: 1 })),
+				baseUrl: opt(str({ minLength: 1 })),
+				apiKey: opt(str({ minLength: 1 })),
+				api: opt(str({ minLength: 1 })),
+				oauth: opt(lit("radius")),
+				headers: opt(headersSchema),
+				compat: opt(ProviderCompatSchema),
+				authHeader: opt(bool()),
+				models: opt(arr(modelDefinitionSchema)),
+				modelOverrides: opt(map(modelOverrideSchema)),
+			},
+			{ open: true },
+		);
+
+		const modelsConfigSchema = unsafe<ValidatedModelsConfig>(
+			obj(
+				{
+					$schema: opt(str()),
+					providers: map(providerConfigSchema),
+				},
+				{ open: true },
+			),
+		);
+		validateModelsConfig = compile(modelsConfigSchema);
 	}
 	return validateModelsConfig;
 }
 
-export type ModelsJsonModel = Static<typeof ModelDefinitionSchema>;
-export type ModelsJsonModelOverride = Static<typeof ModelOverrideSchema>;
-export type ModelsJsonProvider = Static<typeof ProviderConfigSchema>;
-
-function formatValidationPath(error: TLocalizedValidationError): string {
-	if (error.keyword === "required") {
-		const requiredProperties = (error.params as { requiredProperties?: string[] }).requiredProperties;
-		const requiredProperty = requiredProperties?.[0];
-		if (requiredProperty) {
-			const basePath = error.instancePath.replace(/^\//, "").replace(/\//g, ".");
-			return basePath ? `${basePath}.${requiredProperty}` : requiredProperty;
-		}
-	}
-	const path = error.instancePath.replace(/^\//, "").replace(/\//g, ".");
+function formatValidationPath(error: ValidationError): string {
+	const path = error.path.replace(/^\//, "").replace(/\//g, ".");
 	return path || "root";
 }
 
@@ -181,7 +162,9 @@ export class ModelConfig {
 		try {
 			content = await readFile(path, "utf-8");
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return new ModelConfig(new Map());
+			if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+				return new ModelConfig(new Map());
+			}
 			return new ModelConfig(
 				new Map(),
 				`Failed to load models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${path}`,
@@ -198,11 +181,11 @@ export class ModelConfig {
 			);
 		}
 
-		const validator = await getValidateModelsConfig();
-		if (!validator.Check(parsed)) {
+		const validator = getValidateModelsConfig();
+		if (!validator.check(parsed)) {
 			const errors =
 				validator
-					.Errors(parsed)
+					.errors(parsed)
 					.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
 					.join("\n") || "Unknown schema error";
 			return new ModelConfig(new Map(), `Invalid models.json schema:\n${errors}\n\nFile: ${path}`);

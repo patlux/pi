@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { CompatSchemasByApi } from "@earendil-works/pi-ai/providers/compat-schema";
 import { ModelInputLimitsSchema } from "@earendil-works/pi-ai/providers/model-schema";
 import type { TSchema } from "typebox";
-import { ModelsJsonSchemas } from "../src/core/model-config.ts";
+import { ModelsJsonSchemas } from "../src/core/model-config-schema.ts";
 
 const packageDirectory = fileURLToPath(new URL("..", import.meta.url));
 const generatedComment =

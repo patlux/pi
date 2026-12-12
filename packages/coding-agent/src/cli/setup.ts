@@ -1,5 +1,5 @@
 import { APP_NAME } from "../config.ts";
-import { configureHttpDispatcher } from "../core/http-dispatcher.ts";
+import { configureHttpDispatcherLazy } from "../core/http-dispatcher-lazy.ts";
 
 export function setupCli(): void {
 	process.title = APP_NAME;
@@ -7,7 +7,7 @@ export function setupCli(): void {
 	process.env.AI_AGENT = "pi";
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
 
-	// Configure undici before provider SDKs issue requests. Settings are applied
-	// once SettingsManager has loaded global/project configuration.
-	configureHttpDispatcher();
+	// Defer undici (~1 MB / 109 files) until the first fetch() request; settings
+	// update the pending timeout once SettingsManager loads configuration.
+	configureHttpDispatcherLazy();
 }

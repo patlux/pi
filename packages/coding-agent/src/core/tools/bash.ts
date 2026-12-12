@@ -1,8 +1,8 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
+import { bool, num, obj, opt, type Static, str } from "@earendil-works/pi-schema";
 import { spawn } from "child_process";
-import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getShellConfig,
@@ -37,10 +37,13 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 	return timeoutMs;
 }
 
-const bashSchema = Type.Object({
-	command: Type.String({ description: "Shell command to execute" }),
-	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
-});
+const bashSchema = obj(
+	{
+		command: str({ description: "Shell command to execute" }),
+		timeout: opt(num({ description: "Timeout in seconds (optional, no default timeout)" })),
+	},
+	{ open: true },
+);
 
 export const bashToolSystemPromptContribution = {
 	snippet: "Execute bash commands (ls, grep, find, etc.)",
@@ -53,16 +56,19 @@ export type BashToolInput = Static<typeof bashSchema>;
  * Result for programmatic callers such as codemode scripts. A non-zero exit code is an error result for the model, but scripts still resolve to this value.
  * `output` is not limited like the model-facing output: callers decide how much of it reaches the model.
  */
-const bashOutputSchema = Type.Object({
-	output: Type.String({ description: "Combined stdout and stderr, possibly truncated" }),
-	truncated: Type.Boolean(),
-	full_output_path: Type.Optional(Type.String({ description: "Full output, when truncated" })),
-	full_output_error: Type.Optional(
-		Type.String({ description: "Why the full output could not be saved, when truncated and saving failed" }),
-	),
-	exit_code: Type.Number(),
-	wall_time_seconds: Type.Number(),
-});
+const bashOutputSchema = obj(
+	{
+		output: str({ description: "Combined stdout and stderr, possibly truncated" }),
+		truncated: bool(),
+		full_output_path: opt(str({ description: "Full output, when truncated" })),
+		full_output_error: opt(
+			str({ description: "Why the full output could not be saved, when truncated and saving failed" }),
+		),
+		exit_code: num(),
+		wall_time_seconds: num(),
+	},
+	{ open: true },
+);
 
 export type BashToolOutput = Static<typeof bashOutputSchema>;
 

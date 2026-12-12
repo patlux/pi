@@ -11,18 +11,19 @@
 import type { CodemodeJsonSchema } from "@earendil-works/pi-codemode";
 import { searchCatalog } from "@earendil-works/pi-codemode/discovery";
 import { isMcpInputSchemaDeclarable } from "@earendil-works/pi-mcp";
-import { type Static, Type } from "typebox";
+import { num, obj, opt, type Static, str } from "@earendil-works/pi-schema";
 import type { ExtensionAPI, ToolDefinition, ToolExposure } from "../../core/extensions/types.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 export const DEFAULT_TOOL_SEARCH_LIMIT = 8;
 
-export const toolSearchSchema = Type.Object({
-	query: Type.String({ description: "Search query for deferred tools." }),
-	limit: Type.Optional(
-		Type.Number({ description: `Maximum number of tools to return. Defaults to ${DEFAULT_TOOL_SEARCH_LIMIT}.` }),
-	),
-});
+export const toolSearchSchema = obj(
+	{
+		query: str({ description: "Search query for deferred tools." }),
+		limit: opt(num({ description: `Maximum number of tools to return. Defaults to ${DEFAULT_TOOL_SEARCH_LIMIT}.` })),
+	},
+	{ open: true },
+);
 
 export type ToolSearchInput = Static<typeof toolSearchSchema>;
 
