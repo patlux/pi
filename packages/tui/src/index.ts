@@ -164,6 +164,7 @@ export {
 	setCapabilityOverrides,
 	setCellDimensions,
 	type TerminalCapabilities,
+	warmTerminalCapabilities,
 } from "./terminal-image.ts";
 export {
 	type Component,

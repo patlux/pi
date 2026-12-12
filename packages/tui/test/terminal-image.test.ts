@@ -20,6 +20,7 @@ import {
 	getKittyImageMetadata,
 	getKittyImagePlacement,
 	getKittyImagePlacementRows,
+	getTerminalColorMode,
 	hyperlink,
 	imageFallback,
 	isImageLine,
@@ -513,6 +514,20 @@ describe("detectCapabilities", () => {
 		withEnv({ TERM: "xterm-direct" }, () => {
 			assert.strictEqual(detectCapabilities(() => false).trueColor, true);
 		});
+	});
+
+	it("resolves getTerminalColorMode inside tmux without populating cachedCapabilities via tmux probe", () => {
+		resetCapabilitiesCache();
+		try {
+			withEnv({ TMUX: "/tmp/tmux-1000/default,1234,0", TERM: "tmux-256color", COLORTERM: "truecolor" }, () => {
+				assert.strictEqual(getTerminalColorMode(), "truecolor");
+			});
+			withEnv({ TMUX: "/tmp/tmux-1000/default,1234,0", TERM: "tmux-256color", COLORTERM: undefined }, () => {
+				assert.strictEqual(getTerminalColorMode(), "256color");
+			});
+		} finally {
+			resetCapabilitiesCache();
+		}
 	});
 });
 

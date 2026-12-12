@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,6 +35,81 @@ export interface ImageRenderOptions {
 
 let cachedCapabilities: TerminalCapabilities | null = null;
 let capabilityOverrides: Partial<TerminalCapabilities> = {};
+let cachedTmuxHyperlinks: { tmuxEnv: string | undefined; value: boolean } | undefined;
+let tmuxHyperlinksProbeInFlight = false;
+
+function parseTmuxTermfeatures(output: string): boolean {
+	return output
+		.split(",")
+		.map((feature) => feature.trim())
+		.includes("hyperlinks");
+}
+
+function isTmuxEnvironment(): boolean {
+	const term = process.env.TERM?.toLowerCase() || "";
+	return Boolean(process.env.TMUX || term.startsWith("tmux"));
+}
+
+/**
+ * Start probing tmux hyperlink forwarding asynchronously without blocking startup.
+ * The child process is unref'd so short-lived CLI commands never wait for it.
+ */
+export function warmTerminalCapabilities(): void {
+	if (tmuxHyperlinksProbeInFlight) return;
+	if (!isTmuxEnvironment()) return;
+	if (process.env.PI_HYPERLINKS !== undefined || capabilityOverrides.hyperlinks !== undefined) return;
+	const tmuxEnv = process.env.TMUX;
+	if (cachedTmuxHyperlinks && cachedTmuxHyperlinks.tmuxEnv === tmuxEnv) return;
+
+	tmuxHyperlinksProbeInFlight = true;
+	try {
+		const child = execFile(
+			"tmux",
+			["display-message", "-p", "#{client_termfeatures}"],
+			{ encoding: "utf8", timeout: 250 },
+			(error, stdout) => {
+				tmuxHyperlinksProbeInFlight = false;
+				const value = !error && typeof stdout === "string" ? parseTmuxTermfeatures(stdout) : false;
+				cachedTmuxHyperlinks = { tmuxEnv, value };
+				if (
+					cachedCapabilities &&
+					capabilityOverrides.hyperlinks === undefined &&
+					process.env.PI_HYPERLINKS === undefined
+				) {
+					cachedCapabilities = { ...cachedCapabilities, hyperlinks: value };
+				}
+			},
+		);
+		child.unref();
+	} catch {
+		tmuxHyperlinksProbeInFlight = false;
+	}
+}
+
+/**
+ * Checks whether the attached tmux client forwards OSC 8 hyperlinks to the
+ * outer terminal. tmux only re-emits them when its `client_termfeatures` lists
+ * `hyperlinks`, and strips them otherwise. On any error fallbacks `false`.
+ */
+function probeTmuxHyperlinks(): boolean {
+	const tmuxEnv = process.env.TMUX;
+	if (cachedTmuxHyperlinks && cachedTmuxHyperlinks.tmuxEnv === tmuxEnv) {
+		return cachedTmuxHyperlinks.value;
+	}
+	try {
+		const termfeatures = execFileSync("tmux", ["display-message", "-p", "#{client_termfeatures}"], {
+			encoding: "utf8",
+			timeout: 250,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		const value = parseTmuxTermfeatures(termfeatures);
+		cachedTmuxHyperlinks = { tmuxEnv, value };
+		return value;
+	} catch {
+		cachedTmuxHyperlinks = { tmuxEnv, value: false };
+		return false;
+	}
+}
 
 // Default cell dimensions - updated by TUI when terminal responds to query
 let cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 };
@@ -45,27 +120,6 @@ export function getCellDimensions(): CellDimensions {
 
 export function setCellDimensions(dims: CellDimensions): void {
 	cellDimensions = dims;
-}
-
-/**
- * Checks whether the attached tmux client forwards OSC 8 hyperlinks to the
- * outer terminal. tmux only re-emits them when its `client_termfeatures` lists
- * `hyperlinks`, and strips them otherwise. On any error fallbacks `false`.
- */
-function probeTmuxHyperlinks(): boolean {
-	try {
-		const termfeatures = execSync("tmux display-message -p '#{client_termfeatures}'", {
-			encoding: "utf8",
-			timeout: 250,
-			stdio: ["ignore", "pipe", "ignore"],
-		});
-		return termfeatures
-			.split(",")
-			.map((feature) => feature.trim())
-			.includes("hyperlinks");
-	} catch {
-		return false;
-	}
 }
 
 function detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink: () => boolean): TerminalCapabilities {
@@ -192,12 +246,23 @@ export function getCapabilities(): TerminalCapabilities {
 	return cachedCapabilities;
 }
 
-export function getTerminalColorMode(capabilities: TerminalCapabilities = getCapabilities()): TerminalColorMode {
-	return capabilities.trueColor ? "truecolor" : "256color";
+export function getTerminalColorMode(capabilities?: TerminalCapabilities): TerminalColorMode {
+	if (capabilities !== undefined) {
+		return capabilities.trueColor ? "truecolor" : "256color";
+	}
+	if (cachedCapabilities !== null) {
+		return cachedCapabilities.trueColor ? "truecolor" : "256color";
+	}
+	if (capabilityOverrides.trueColor !== undefined) {
+		return capabilityOverrides.trueColor ? "truecolor" : "256color";
+	}
+	// Truecolor never depends on tmux hyperlink forwarding, so avoid spawning tmux just to build themes.
+	return detectCapabilities(() => false).trueColor ? "truecolor" : "256color";
 }
 
 export function resetCapabilitiesCache(): void {
 	cachedCapabilities = null;
+	cachedTmuxHyperlinks = undefined;
 }
 
 /** Override selected auto-detected capabilities. */
