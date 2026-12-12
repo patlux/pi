@@ -389,6 +389,28 @@ describe("TUI chat performance", () => {
 		}
 	});
 
+	// Expected values are upstream's output. An unterminated CSI runs on to its next final byte (m, G, K, H or J),
+	// so it can swallow text and other codes; the fast paths must read such a code as upstream's scan does.
+	it("utils fast paths track malformed escape sequences as upstream does", () => {
+		// `\x1b[?25l wide \x1b[4m` is one code. It ends in an SGR that turns underline on.
+		assert.deepStrictEqual(wrapTextWithAnsi("\x1b[?25l wide \x1b[4munder lined text", 6), [
+			"\x1b[?25l wide \x1b[4munder\x1b[24m",
+			"\x1b[4mlined\x1b[24m",
+			"\x1b[4mtext",
+		]);
+		// A one-character URL closed by BEL has the length of a hyperlink close ended by ST.
+		assert.deepStrictEqual(wrapTextWithAnsi("\x1b]8;;X\x07one two three\x1b]8;;\x07", 5), [
+			"\x1b]8;;X\x07one\x1b]8;;\x07",
+			"\x1b]8;;X\x07two\x1b]8;;\x07",
+			"\x1b]8;;X\x07three\x1b]8;;\x07",
+		]);
+		// The hyperlink introducer is inside the unterminated CSI before it: no hyperlink is open at the cut.
+		assert.strictEqual(
+			truncateToWidth("ab\x1b[\x1b]8;;https://e.x\x1b\\\x1b[1mcdefgh", 4, "…"),
+			"ab\x1b[\x1b]8;;https://e.x\x1b\\\x1b[1mc\x1b[0m…\x1b[0m",
+		);
+	});
+
 	it("utils fast paths preserve exact ANSI, tab, umlaut, emoji, and combining-mark semantics", () => {
 		const styled = "\x1b[38;2;130;170;255mexport\x1b[0m \x1b[2mäöüß•\x1b[0m\t🚀";
 		assert.strictEqual(visibleWidth(styled), 17);

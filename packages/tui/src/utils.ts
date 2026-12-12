@@ -790,22 +790,26 @@ function formatOsc8Close(terminator: Osc8Terminator): string {
 }
 
 function getActiveOsc8Close(prefix: string): string {
-	let idx = prefix.indexOf("\x1b]8;");
-	if (idx === -1) {
+	if (!prefix.includes("\x1b]8;")) {
 		return "";
 	}
 
+	// Walk every escape code in order. An OSC 8 introducer inside another code is part of that code,
+	// not a hyperlink: an unterminated CSI runs on to its next final byte and can swallow one.
 	let activeHyperlink: ActiveHyperlink | null = null;
+	let idx = prefix.indexOf("\x1b");
 	while (idx !== -1) {
 		const ansiLen = ansiCodeLength(prefix, idx);
 		if (ansiLen > 0) {
-			const hyperlink = parseOsc8Hyperlink(prefix.slice(idx, idx + ansiLen));
-			if (hyperlink !== undefined) {
-				activeHyperlink = hyperlink;
+			if (prefix.startsWith("\x1b]8;", idx)) {
+				const hyperlink = parseOsc8Hyperlink(prefix.slice(idx, idx + ansiLen));
+				if (hyperlink !== undefined) {
+					activeHyperlink = hyperlink;
+				}
 			}
-			idx = prefix.indexOf("\x1b]8;", idx + ansiLen);
+			idx = prefix.indexOf("\x1b", idx + ansiLen);
 		} else {
-			idx = prefix.indexOf("\x1b]8;", idx + 4);
+			idx = prefix.indexOf("\x1b", idx + 1);
 		}
 	}
 	return activeHyperlink ? formatOsc8Close(activeHyperlink.terminator) : "";
@@ -841,8 +845,9 @@ class AnsiCodeTracker {
 		// OSC 8 hyperlink: \x1b]8;;<url>\x1b\\ (open) or \x1b]8;;\x1b\\ (close).
 		if (second === 0x5d) {
 			// Zero-alloc fast path for standard OSC 8 close: `\x1b]8;;\x07` (len 6) or `\x1b]8;;\x1b\\` (len 7).
+			// A length of 7 is also a one-character URL closed by BEL, so the terminator is checked.
 			if (
-				(len === 6 || len === 7) &&
+				(len === 6 || (len === 7 && str.charCodeAt(start + 5) === 0x1b && str.charCodeAt(start + 6) === 0x5c)) &&
 				str.charCodeAt(start + 2) === 0x38 &&
 				str.charCodeAt(start + 3) === 0x3b &&
 				str.charCodeAt(start + 4) === 0x3b
@@ -872,7 +877,13 @@ class AnsiCodeTracker {
 		// Validate characters are strictly digits/semicolons (matches /\x1b\[([\d;]*)m/).
 		for (let k = start + 2; k < end; k++) {
 			const ch = str.charCodeAt(k);
-			if (ch !== 0x3b && (ch < 0x30 || ch > 0x39)) return;
+			if (ch !== 0x3b && (ch < 0x30 || ch > 0x39)) {
+				// An unterminated CSI runs on to the next final byte and can swallow a whole SGR code
+				// (`\x1b[?25l…\x1b[1m`). The unanchored pattern finds that code, so take the same one.
+				const embedded = /\x1b\[[\d;]*m/.exec(str.slice(start + 2, start + len));
+				if (embedded) this.processSlice(embedded[0], 0, embedded[0].length);
+				return;
+			}
 		}
 
 		let pos = start + 2;
