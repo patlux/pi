@@ -1,0 +1,787 @@
+{
+  "environment": {
+    "platform": "darwin-arm64",
+    "cpus": "Apple M4 Max",
+    "cpuCount": 16,
+    "loadAvgRatio": 1.28,
+    "runtime": "node v22.22.0",
+    "baselineVersion": "1.10.0",
+    "mimallocPurgeZero": true,
+    "disableNativeFast": false,
+    "nativeActive": false,
+    "runs": 3
+  },
+  "fixtures": {
+    "giantEntries": 24018,
+    "giantBytes": 522563187,
+    "giantMb": 498.4,
+    "uncompactedEntries": 3403,
+    "uncompactedBytes": 125987545,
+    "uncompactedMb": 120.2,
+    "resumeSessions": 60,
+    "resumeBytes": 185665705,
+    "resumeMb": 177.1,
+    "skillsCount": 100,
+    "themesCount": 3
+  },
+  "results": {
+    "B1_session_open_giant": {
+      "baseline": {
+        "workload": "B1_session_open_giant",
+        "eqHash": "2a87f72daee9bd77",
+        "openMs": 422.5,
+        "startupTotalMs": 432.1,
+        "cpuMs": 472.5,
+        "rssMb": 598.6,
+        "heapMb": 509,
+        "physMb": 618,
+        "peakMb": 647,
+        "coldEntries": 0,
+        "nativeActive": false
+      },
+      "candidate": {
+        "workload": "B1_session_open_giant",
+        "eqHash": "2a87f72daee9bd77",
+        "openMs": 121.6,
+        "startupTotalMs": 124.4,
+        "cpuMs": 170.8,
+        "rssMb": 99.8,
+        "heapMb": 20.7,
+        "physMb": 75,
+        "peakMb": 77,
+        "coldEntries": 23491,
+        "nativeActive": false
+      },
+      "eqHash": "2a87f72daee9bd77",
+      "spreadPct": {
+        "openMs": 2.2,
+        "startupTotalMs": 2.7,
+        "cpuMs": 6.1,
+        "rssMb": 0.8,
+        "heapMb": 0,
+        "physMb": 0.3,
+        "peakMb": 1.3,
+        "coldEntries": 0
+      }
+    },
+    "B2_resume_session_list": {
+      "baseline": {
+        "workload": "B2_resume_session_list",
+        "eqHash": "44fdf106a47dcbda",
+        "sessions": 60,
+        "totalMs": 291.6,
+        "cpuMs": 362.7,
+        "nativeActive": false
+      },
+      "candidate": {
+        "workload": "B2_resume_session_list",
+        "eqHash": "44fdf106a47dcbda",
+        "sessions": 60,
+        "totalMs": 28.6,
+        "cpuMs": 67.3,
+        "nativeActive": false
+      },
+      "eqHash": "44fdf106a47dcbda",
+      "spreadPct": {
+        "sessions": 0,
+        "totalMs": 14,
+        "cpuMs": 18.3
+      }
+    },
+    "B3_tui_main_screen_10k": {
+      "baseline": {
+        "workload": "B3_tui_main_screen_10k",
+        "eqHash": "9bd115f6e9d340d6",
+        "totalLines": 9606,
+        "totalMs": 34.75,
+        "msPerFrame": 0.579,
+        "cpuMs": 82.97,
+        "rssChurnMb": 1.7
+      },
+      "candidate": {
+        "workload": "B3_tui_main_screen_10k",
+        "eqHash": "9bd115f6e9d340d6",
+        "totalLines": 9606,
+        "totalMs": 16.76,
+        "msPerFrame": 0.279,
+        "cpuMs": 44.97,
+        "rssChurnMb": 0.9
+      },
+      "eqHash": "9bd115f6e9d340d6",
+      "spreadPct": {
+        "totalLines": 0,
+        "totalMs": 18.5,
+        "msPerFrame": 18.3,
+        "cpuMs": 14,
+        "rssChurnMb": 17.6
+      }
+    },
+    "B4_markdown_stream_long": {
+      "baseline": {
+        "workload": "B4_markdown_stream_long",
+        "eqHash": "06c93bc413f5558c",
+        "chars": 7368,
+        "totalMs": 57.91,
+        "cpuMs": 126.83
+      },
+      "candidate": {
+        "workload": "B4_markdown_stream_long",
+        "eqHash": "06c93bc413f5558c",
+        "chars": 7368,
+        "totalMs": 40.84,
+        "cpuMs": 46.81
+      },
+      "eqHash": "06c93bc413f5558c",
+      "spreadPct": {
+        "chars": 0,
+        "totalMs": 8.4,
+        "cpuMs": 6.2
+      }
+    },
+    "B5_tui_utils_hotpath": {
+      "baseline": {
+        "workload": "B5_tui_utils_hotpath",
+        "eqHash": "d1a56c3db7aaa169",
+        "totalMs": 590.8,
+        "cpuMs": 653.69,
+        "widthSum": 4008000
+      },
+      "candidate": {
+        "workload": "B5_tui_utils_hotpath",
+        "eqHash": "d1a56c3db7aaa169",
+        "totalMs": 85.74,
+        "cpuMs": 129.83,
+        "widthSum": 4008000
+      },
+      "eqHash": "d1a56c3db7aaa169",
+      "spreadPct": {
+        "totalMs": 6.9,
+        "cpuMs": 7,
+        "widthSum": 0
+      }
+    },
+    "B6_tree_selector_25k": {
+      "baseline": {
+        "workload": "B6_tree_selector_25k",
+        "eqHash": "acc3411e6ebcb7c5",
+        "openRenderMs": 59.1,
+        "totalMs": 66.2,
+        "cpuMs": 107
+      },
+      "candidate": {
+        "workload": "B6_tree_selector_25k",
+        "eqHash": "acc3411e6ebcb7c5",
+        "openRenderMs": 26.9,
+        "totalMs": 32.2,
+        "cpuMs": 50.9
+      },
+      "eqHash": "acc3411e6ebcb7c5",
+      "spreadPct": {
+        "openRenderMs": 17.8,
+        "totalMs": 15,
+        "cpuMs": 19.7
+      }
+    },
+    "B7_turn_loop_25k": {
+      "baseline": {
+        "workload": "B7_turn_loop_25k",
+        "eqHash": "2d0f435f57ff6ad9",
+        "totalMs": 377.04,
+        "cpuMs": 412.93
+      },
+      "candidate": {
+        "workload": "B7_turn_loop_25k",
+        "eqHash": "2d0f435f57ff6ad9",
+        "totalMs": 7.83,
+        "cpuMs": 14.25
+      },
+      "eqHash": "2d0f435f57ff6ad9",
+      "spreadPct": {
+        "totalMs": 12.6,
+        "cpuMs": 7.6
+      }
+    },
+    "B8_startup_and_highlight": {
+      "baseline": {
+        "workload": "B8_startup_and_highlight",
+        "eqHash": "cfda3dbb64cb71e6",
+        "startupMs": 374.9,
+        "cpuMs": 539.7,
+        "rssMb": 138.5,
+        "heapMb": 37.2,
+        "physMb": 113,
+        "peakMb": 113
+      },
+      "candidate": {
+        "workload": "B8_startup_and_highlight",
+        "eqHash": "cfda3dbb64cb71e6",
+        "startupMs": 265.2,
+        "cpuMs": 407.5,
+        "rssMb": 127.2,
+        "heapMb": 26.8,
+        "physMb": 100,
+        "peakMb": 100
+      },
+      "eqHash": "cfda3dbb64cb71e6",
+      "spreadPct": {
+        "startupMs": 55,
+        "cpuMs": 7.9,
+        "rssMb": 4.2,
+        "heapMb": 0.4,
+        "physMb": 6,
+        "peakMb": 6
+      }
+    },
+    "B9_cli_version": {
+      "baseline": {
+        "workload": "B9_cli_version",
+        "eqHash": "e91dee3b412922e5",
+        "medianMs": 371.2,
+        "bundleMedianMs": 137.37
+      },
+      "candidate": {
+        "workload": "B9_cli_version",
+        "eqHash": "e91dee3b412922e5",
+        "medianMs": 32.67,
+        "bundleMedianMs": 33.76
+      },
+      "eqHash": "e91dee3b412922e5",
+      "spreadPct": {
+        "medianMs": 4.3,
+        "bundleMedianMs": 4.4
+      }
+    },
+    "B10_json_repair": {
+      "baseline": {
+        "workload": "B10_json_repair",
+        "eqHash": "dc4de6efd7559f59",
+        "totalMs": 241.21,
+        "cpuMs": 260.25
+      },
+      "candidate": {
+        "workload": "B10_json_repair",
+        "eqHash": "dc4de6efd7559f59",
+        "totalMs": 42.11,
+        "cpuMs": 53.13
+      },
+      "eqHash": "dc4de6efd7559f59",
+      "spreadPct": {
+        "totalMs": 3.3,
+        "cpuMs": 3.8
+      }
+    },
+    "B11_highlight_stream": {
+      "baseline": {
+        "workload": "B11_highlight_stream",
+        "eqHash": "aa2f90472304bb4d",
+        "totalMs": 275,
+        "cpuMs": 339.21
+      },
+      "candidate": {
+        "workload": "B11_highlight_stream",
+        "eqHash": "aa2f90472304bb4d",
+        "totalMs": 16.7,
+        "cpuMs": 46.59
+      },
+      "eqHash": "aa2f90472304bb4d",
+      "spreadPct": {
+        "totalMs": 2.8,
+        "cpuMs": 2.9
+      }
+    },
+    "B12_fuzzy_and_diff": {
+      "baseline": {
+        "workload": "B12_fuzzy_and_diff",
+        "eqHash": "3d79989942b1656b",
+        "totalMs": 35.08,
+        "cpuMs": 79.36
+      },
+      "candidate": {
+        "workload": "B12_fuzzy_and_diff",
+        "eqHash": "3d79989942b1656b",
+        "totalMs": 25.4,
+        "cpuMs": 48.99
+      },
+      "eqHash": "3d79989942b1656b",
+      "spreadPct": {
+        "totalMs": 3.8,
+        "cpuMs": 8.5
+      }
+    },
+    "B13_uncompacted_active_session": {
+      "baseline": {
+        "workload": "B13_uncompacted_active_session",
+        "eqHash": "0a56a5bfa9957a74",
+        "openMs": 105.2,
+        "buildContextMs": 1.7,
+        "totalMs": 106.9,
+        "cpuMs": 124.8,
+        "rssMb": 204.9,
+        "heapMb": 130.9,
+        "physMb": 193,
+        "peakMb": 210,
+        "coldEntries": 0,
+        "nativeActive": false
+      },
+      "candidate": {
+        "workload": "B13_uncompacted_active_session",
+        "eqHash": "0a56a5bfa9957a74",
+        "openMs": 28.8,
+        "buildContextMs": 110.3,
+        "totalMs": 139.4,
+        "cpuMs": 202.4,
+        "rssMb": 175.5,
+        "heapMb": 13.2,
+        "physMb": 160,
+        "peakMb": 245,
+        "coldEntries": 3180,
+        "nativeActive": false
+      },
+      "eqHash": "0a56a5bfa9957a74",
+      "spreadPct": {
+        "openMs": 6.5,
+        "buildContextMs": 11.8,
+        "totalMs": 6.5,
+        "cpuMs": 5.4,
+        "rssMb": 5.5,
+        "heapMb": 0,
+        "physMb": 5.6,
+        "peakMb": 4.1,
+        "coldEntries": 0
+      }
+    },
+    "B14_idle_reclamation_and_caches": {
+      "baseline": {
+        "workload": "B14_idle_reclamation_and_caches",
+        "eqHash": "41f77af8fba2b9b7",
+        "reclaimMs": 0.01,
+        "cpuMs": 0.04,
+        "beforeHeapMb": 141.2,
+        "afterHeapMb": 141.2,
+        "beforePhysMb": 229,
+        "afterPhysMb": 230,
+        "heapDropMb": 0,
+        "coldEntriesBefore": 0,
+        "coldEntriesAfter": 0,
+        "imageCacheBounded": false,
+        "rerenderIdentical": true
+      },
+      "candidate": {
+        "workload": "B14_idle_reclamation_and_caches",
+        "eqHash": "41f77af8fba2b9b7",
+        "reclaimMs": 1.26,
+        "cpuMs": 1.45,
+        "beforeHeapMb": 19.5,
+        "afterHeapMb": 14.3,
+        "beforePhysMb": 71,
+        "afterPhysMb": 66,
+        "heapDropMb": 5.2,
+        "coldEntriesBefore": 3180,
+        "coldEntriesAfter": 3199,
+        "imageCacheBounded": true,
+        "rerenderIdentical": true
+      },
+      "eqHash": "41f77af8fba2b9b7",
+      "spreadPct": {
+        "reclaimMs": 10.3,
+        "cpuMs": 64.1,
+        "beforeHeapMb": 0.1,
+        "afterHeapMb": 0.1,
+        "beforePhysMb": 4.2,
+        "afterPhysMb": 4.5,
+        "heapDropMb": 0,
+        "coldEntriesBefore": 0,
+        "coldEntriesAfter": 0
+      }
+    },
+    "B15_tui_50k_alloc_churn": {
+      "baseline": {
+        "workload": "B15_tui_50k_alloc_churn",
+        "eqHash": "b07da6cb7fde193e",
+        "transcriptLines": 50001,
+        "totalMs": 475.18,
+        "msPerFrame": 1.32,
+        "loaderMsPerFrame": 1.672,
+        "editorMsPerFrame": 1.101,
+        "streamMsPerFrame": 1.163,
+        "cpuMs": 479.17,
+        "allocatedKiBPerFrame": 3747,
+        "loaderKiB": 3706.8,
+        "editorKiB": 3703.6,
+        "streamKiB": 3829.9,
+        "retainedHeapMb": 31.9
+      },
+      "candidate": {
+        "workload": "B15_tui_50k_alloc_churn",
+        "eqHash": "b07da6cb7fde193e",
+        "transcriptLines": 50001,
+        "totalMs": 150.36,
+        "msPerFrame": 0.418,
+        "loaderMsPerFrame": 0.491,
+        "editorMsPerFrame": 0.395,
+        "streamMsPerFrame": 0.389,
+        "cpuMs": 188.34,
+        "allocatedKiBPerFrame": 1153.8,
+        "loaderKiB": 1148.4,
+        "editorKiB": 1147.6,
+        "streamKiB": 1165.3,
+        "retainedHeapMb": 368.1
+      },
+      "eqHash": "b07da6cb7fde193e",
+      "spreadPct": {
+        "transcriptLines": 0,
+        "totalMs": 6.2,
+        "msPerFrame": 6.1,
+        "loaderMsPerFrame": 13,
+        "editorMsPerFrame": 10.4,
+        "streamMsPerFrame": 9.8,
+        "cpuMs": 6,
+        "allocatedKiBPerFrame": 0.3,
+        "loaderKiB": 0.6,
+        "editorKiB": 0.4,
+        "streamKiB": 0.4,
+        "retainedHeapMb": 0
+      }
+    },
+    "B16_startup_skills_and_lazy_modules": {
+      "baseline": {
+        "workload": "B16_startup_skills_and_lazy_modules",
+        "eqHash": "f4c39d7169988ff9",
+        "startupMs": 389.9,
+        "cpuMs": 560.5,
+        "rssMb": 141.6,
+        "heapMb": 38.5,
+        "physMb": 116,
+        "peakMb": 116,
+        "skillsLoaded": 100,
+        "themesLoaded": 3,
+        "moduleTrackingSupported": true,
+        "forbiddenCount": 5,
+        "forbiddenLoadedModules": [
+          "yaml",
+          "semver",
+          "diff",
+          "lovely-mermaid",
+          "hljs-yaml-eager"
+        ]
+      },
+      "candidate": {
+        "workload": "B16_startup_skills_and_lazy_modules",
+        "eqHash": "f4c39d7169988ff9",
+        "startupMs": 262.8,
+        "cpuMs": 413.5,
+        "rssMb": 126.5,
+        "heapMb": 27.3,
+        "physMb": 100,
+        "peakMb": 100,
+        "skillsLoaded": 100,
+        "themesLoaded": 3,
+        "moduleTrackingSupported": true,
+        "forbiddenCount": 0,
+        "forbiddenLoadedModules": []
+      },
+      "eqHash": "f4c39d7169988ff9",
+      "spreadPct": {
+        "startupMs": 4.1,
+        "cpuMs": 2.9,
+        "rssMb": 0.6,
+        "heapMb": 0,
+        "physMb": 1,
+        "peakMb": 1,
+        "skillsLoaded": 0,
+        "themesLoaded": 0,
+        "forbiddenCount": 0
+      }
+    }
+  },
+  "gates": {
+    "ok": true,
+    "hostNoisy": true,
+    "counts": {
+      "PASS": 29,
+      "FAIL": 0,
+      "UPSTREAM_CAUGHT_UP": 0,
+      "WARN_NOISY": 0,
+      "SKIP": 0
+    },
+    "checks": [
+      {
+        "id": "B1-cold-entries",
+        "tier": "structural",
+        "workload": "B1_session_open_giant",
+        "metric": "coldEntries",
+        "status": "PASS",
+        "code": "OK",
+        "message": "coldEntries=23491 >= 500"
+      },
+      {
+        "id": "B1-heap-abs",
+        "tier": "structural",
+        "workload": "B1_session_open_giant",
+        "metric": "heapMb",
+        "status": "PASS",
+        "code": "OK",
+        "message": "heapMb=20.7 <= 45"
+      },
+      {
+        "id": "B1-heap-ratio",
+        "tier": "structural",
+        "workload": "B1_session_open_giant",
+        "metric": "heapMb",
+        "status": "PASS",
+        "code": "OK",
+        "message": "heapMb=20.7 (4.1% of baseline 509 <= 25%)"
+      },
+      {
+        "id": "B13-cold-entries",
+        "tier": "structural",
+        "workload": "B13_uncompacted_active_session",
+        "metric": "coldEntries",
+        "status": "PASS",
+        "code": "OK",
+        "message": "coldEntries=3180 >= 400"
+      },
+      {
+        "id": "B13-heap-ratio",
+        "tier": "structural",
+        "workload": "B13_uncompacted_active_session",
+        "metric": "heapMb",
+        "status": "PASS",
+        "code": "OK",
+        "message": "heapMb=13.2 (10.1% of baseline 130.9 <= 55%)"
+      },
+      {
+        "id": "B14-image-cache-bounded",
+        "tier": "structural",
+        "workload": "B14_idle_reclamation_and_caches",
+        "metric": "imageCacheBounded",
+        "status": "PASS",
+        "code": "OK",
+        "message": "imageCacheBounded=true"
+      },
+      {
+        "id": "B14-rerender-identical",
+        "tier": "structural",
+        "workload": "B14_idle_reclamation_and_caches",
+        "metric": "rerenderIdentical",
+        "status": "PASS",
+        "code": "OK",
+        "message": "rerenderIdentical=true"
+      },
+      {
+        "id": "B14-heap-drop",
+        "tier": "structural",
+        "workload": "B14_idle_reclamation_and_caches",
+        "metric": "heapDropMb",
+        "status": "PASS",
+        "code": "OK",
+        "message": "heapDropMb=5.2 >= 2"
+      },
+      {
+        "id": "B14-after-heap-ratio",
+        "tier": "structural",
+        "workload": "B14_idle_reclamation_and_caches",
+        "metric": "afterHeapMb",
+        "status": "PASS",
+        "code": "OK",
+        "message": "afterHeapMb=14.3 (10.1% of baseline 141.2 <= 65%)"
+      },
+      {
+        "id": "B15-alloc-churn-ratio",
+        "tier": "structural",
+        "workload": "B15_tui_50k_alloc_churn",
+        "metric": "allocatedKiBPerFrame",
+        "status": "PASS",
+        "code": "OK",
+        "message": "allocatedKiBPerFrame=1153.8 (30.8% of baseline 3747 <= 60%)"
+      },
+      {
+        "id": "B16-skills-loaded",
+        "tier": "structural",
+        "workload": "B16_startup_skills_and_lazy_modules",
+        "metric": "skillsLoaded",
+        "status": "PASS",
+        "code": "OK",
+        "message": "skillsLoaded=100 (matches fixture skillsCount)"
+      },
+      {
+        "id": "B16-themes-loaded",
+        "tier": "structural",
+        "workload": "B16_startup_skills_and_lazy_modules",
+        "metric": "themesLoaded",
+        "status": "PASS",
+        "code": "OK",
+        "message": "themesLoaded=3 >= 3"
+      },
+      {
+        "id": "B16-no-forbidden-eager-modules",
+        "tier": "structural",
+        "workload": "B16_startup_skills_and_lazy_modules",
+        "metric": "forbiddenCount",
+        "status": "PASS",
+        "code": "OK",
+        "message": "forbiddenCount=0 <= 0"
+      },
+      {
+        "id": "B1-open-speed",
+        "tier": "relative",
+        "workload": "B1_session_open_giant",
+        "metric": "openMs",
+        "ratio": 3.47,
+        "status": "PASS",
+        "code": "OK",
+        "message": "openMs: 3.47x >= 2x (node)"
+      },
+      {
+        "id": "B1-peak-ram",
+        "tier": "relative",
+        "workload": "B1_session_open_giant",
+        "metric": "peakMb",
+        "ratio": 8.4,
+        "status": "PASS",
+        "code": "OK",
+        "message": "peakMb: 8.40x >= 5x (node)"
+      },
+      {
+        "id": "B2-resume-speed",
+        "tier": "relative",
+        "workload": "B2_resume_session_list",
+        "metric": "totalMs",
+        "ratio": 10.2,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 10.20x >= 4x (node)"
+      },
+      {
+        "id": "B3-tui-10k",
+        "tier": "relative",
+        "workload": "B3_tui_main_screen_10k",
+        "metric": "totalMs",
+        "ratio": 2.07,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 2.07x >= 1.35x (node)"
+      },
+      {
+        "id": "B4-markdown-cpu",
+        "tier": "relative",
+        "workload": "B4_markdown_stream_long",
+        "metric": "cpuMs",
+        "ratio": 2.71,
+        "status": "PASS",
+        "code": "OK",
+        "message": "cpuMs: 2.71x >= 1.5x (node)"
+      },
+      {
+        "id": "B5-tui-utils",
+        "tier": "relative",
+        "workload": "B5_tui_utils_hotpath",
+        "metric": "totalMs",
+        "ratio": 6.89,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 6.89x >= 3x (node)"
+      },
+      {
+        "id": "B6-tree-selector",
+        "tier": "relative",
+        "workload": "B6_tree_selector_25k",
+        "metric": "totalMs",
+        "ratio": 2.06,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 2.06x >= 1.35x (node)"
+      },
+      {
+        "id": "B7-turn-loop",
+        "tier": "relative",
+        "workload": "B7_turn_loop_25k",
+        "metric": "totalMs",
+        "ratio": 48.15,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 48.15x >= 20x (node)"
+      },
+      {
+        "id": "B8-startup-heap",
+        "tier": "relative",
+        "workload": "B8_startup_and_highlight",
+        "metric": "heapMb",
+        "ratio": 1.39,
+        "status": "PASS",
+        "code": "OK",
+        "message": "heapMb: 1.39x >= 1.15x (node)"
+      },
+      {
+        "id": "B9-cli-version",
+        "tier": "relative",
+        "workload": "B9_cli_version",
+        "metric": "medianMs",
+        "ratio": 11.36,
+        "status": "PASS",
+        "code": "OK",
+        "message": "medianMs: 11.36x >= 5x (node)"
+      },
+      {
+        "id": "B10-json-repair",
+        "tier": "relative",
+        "workload": "B10_json_repair",
+        "metric": "totalMs",
+        "ratio": 5.73,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 5.73x >= 3x (node)"
+      },
+      {
+        "id": "B11-highlight-stream",
+        "tier": "relative",
+        "workload": "B11_highlight_stream",
+        "metric": "totalMs",
+        "ratio": 16.47,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 16.47x >= 8x (node)"
+      },
+      {
+        "id": "B12-fuzzy-diff",
+        "tier": "relative",
+        "workload": "B12_fuzzy_and_diff",
+        "metric": "totalMs",
+        "ratio": 1.38,
+        "status": "PASS",
+        "code": "OK",
+        "message": "totalMs: 1.38x >= 1.15x (node)"
+      },
+      {
+        "id": "B13-uncompacted-heap",
+        "tier": "relative",
+        "workload": "B13_uncompacted_active_session",
+        "metric": "heapMb",
+        "ratio": 9.92,
+        "status": "PASS",
+        "code": "OK",
+        "message": "heapMb: 9.92x >= 2.5x (node)"
+      },
+      {
+        "id": "B15-50k-frame-time",
+        "tier": "relative",
+        "workload": "B15_tui_50k_alloc_churn",
+        "metric": "msPerFrame",
+        "ratio": 3.16,
+        "status": "PASS",
+        "code": "OK",
+        "message": "msPerFrame: 3.16x >= 1.5x (node)"
+      },
+      {
+        "id": "B16-startup-skills",
+        "tier": "relative",
+        "workload": "B16_startup_skills_and_lazy_modules",
+        "metric": "startupMs",
+        "ratio": 1.48,
+        "status": "PASS",
+        "code": "OK",
+        "message": "startupMs: 1.48x >= 1.1x (node)"
+      }
+    ]
+  }
+}

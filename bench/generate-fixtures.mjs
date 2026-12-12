@@ -4,12 +4,16 @@
 // Produces realistic large JSONL sessions (no private data) so anyone can
 // reproduce upstream-vs-fork benchmarks and verify bit-identical SHA-256 outputs.
 
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
+const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT_DIR = resolve(".bench-fixtures");
 const DEFAULT_GIANT_MB = 500;
+const DEFAULT_UNCOMPACTED_MB = 120;
 const DEFAULT_RESUME_SESSIONS = 60;
+const DEFAULT_SKILLS_COUNT = 100;
 
 // Deterministic xorshift32 PRNG so fixtures are byte-for-byte identical across machines.
 function createRng(seed) {
@@ -42,14 +46,18 @@ function parseArgs(argv) {
 	const opts = {
 		outDir: DEFAULT_OUT_DIR,
 		giantMb: DEFAULT_GIANT_MB,
+		uncompactedMb: DEFAULT_UNCOMPACTED_MB,
 		resumeSessions: DEFAULT_RESUME_SESSIONS,
+		skillsCount: DEFAULT_SKILLS_COUNT,
 		force: false,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--out" && argv[i + 1]) opts.outDir = resolve(argv[++i]);
 		else if (arg === "--session-mb" && argv[i + 1]) opts.giantMb = Number(argv[++i]);
+		else if (arg === "--uncompacted-mb" && argv[i + 1]) opts.uncompactedMb = Number(argv[++i]);
 		else if (arg === "--resume-sessions" && argv[i + 1]) opts.resumeSessions = Number(argv[++i]);
+		else if (arg === "--skills" && argv[i + 1]) opts.skillsCount = Number(argv[++i]);
 		else if (arg === "--force") opts.force = true;
 	}
 	return opts;
@@ -429,38 +437,270 @@ function generateResumeDir(dirPath, count, cwd) {
 	return { sessions: count, totalBytes };
 }
 
+function generateUncompactedSession(filePath, targetMb, cwd) {
+	const rng = createRng(0x5049_1a00);
+	const targetBytes = Math.round(targetMb * 1024 * 1024);
+	const baseTs = 1_760_200_000_000;
+	const lines = [];
+	let approxBytes = 0;
+	let seq = 0;
+	let parentId = null;
+
+	const pushLine = (obj) => {
+		const line = JSON.stringify(obj);
+		lines.push(line);
+		approxBytes += Buffer.byteLength(line, "utf8") + 1;
+	};
+
+	const nextId = (prefix) => {
+		seq++;
+		return `${prefix}${seq.toString(36).padStart(6, "0")}`;
+	};
+
+	const imageBlobs = [makeBase64Blob(rng, 200_000), makeBase64Blob(rng, 260_000)];
+	const textBlobs = [makeTextBlob("uncompacted_read", 28_000), makeTextBlob("uncompacted_bash", 36_000)];
+	const detailsBlob = "D".repeat(8_192);
+	const thinkingBlob = makeTextBlob("deep_analysis", 12_000);
+
+	pushLine({
+		type: "session",
+		version: 3,
+		id: "01a2uncm-0000-7000-8000-000000000001",
+		timestamp: new Date(baseTs).toISOString(),
+		cwd,
+	});
+
+	let turn = 0;
+	// Ensure at least 600 turns AND targetMb bytes, with zero compaction entries.
+	while (approxBytes < targetBytes || turn < 600) {
+		turn++;
+		const ts = baseTs + turn * 2000;
+		const iso = new Date(ts).toISOString();
+
+		if (turn % 10 === 1) {
+			const uId = nextId("u");
+			pushLine({
+				type: "message",
+				id: uId,
+				parentId,
+				timestamp: iso,
+				message: {
+					role: "user",
+					content: `Continue uncompacted analysis step ${turn}.`,
+					timestamp: ts,
+				},
+			});
+			parentId = uId;
+		}
+
+		const aId = nextId("a");
+		const callId = `ucall_${turn}`;
+		const toolName = turn % 2 === 0 ? "bash" : "read";
+		const includeLargeThinking = approxBytes < targetBytes && turn % 4 === 0;
+		pushLine({
+			type: "message",
+			id: aId,
+			parentId,
+			timestamp: iso,
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "thinking",
+						thinking: includeLargeThinking ? thinkingBlob : `Checking active step ${turn}.`,
+					},
+					{
+						type: "toolCall",
+						id: callId,
+						name: toolName,
+						arguments: toolName === "read" ? { path: `src/active-${turn % 30}.ts` } : { command: `echo active-${turn}` },
+					},
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 3200 + (turn % 200),
+					output: 140 + (turn % 80),
+					cacheRead: 25_000,
+					cacheWrite: 0,
+					totalTokens: 28_340 + (turn % 280),
+					cost: { input: 0.01, output: 0.003, cacheRead: 0.008, cacheWrite: 0, total: 0.021 },
+				},
+				stopReason: "toolUse",
+				timestamp: ts + 200,
+			},
+		});
+		parentId = aId;
+
+		const trId = nextId("t");
+		const includeImage = approxBytes < targetBytes && turn % 5 === 0;
+		const includeLargeText = approxBytes < targetBytes && !includeImage;
+		const content = includeImage
+			? [
+					{ type: "text", text: `Active screenshot #${turn}` },
+					{ type: "image", mimeType: "image/png", data: imageBlobs[turn % imageBlobs.length] },
+				]
+			: [{ type: "text", text: includeLargeText ? textBlobs[turn % textBlobs.length] : `ok active ${turn}` }];
+		pushLine({
+			type: "message",
+			id: trId,
+			parentId,
+			timestamp: new Date(ts + 400).toISOString(),
+			message: {
+				role: "toolResult",
+				toolCallId: callId,
+				toolName,
+				content,
+				details: approxBytes < targetBytes && turn % 3 === 0 ? { trace: detailsBlob, turn } : undefined,
+				isError: false,
+				timestamp: ts + 400,
+			},
+		});
+		parentId = trId;
+	}
+
+	// Append 32 small recent entries at the tail so the hot window (newest 64) is compact and predictable.
+	const tailBaseTs = baseTs + (turn + 10) * 2000;
+	for (let k = 0; k < 16; k++) {
+		const ts = tailBaseTs + k * 1000;
+		const uId = nextId("u");
+		pushLine({
+			type: "message",
+			id: uId,
+			parentId,
+			timestamp: new Date(ts).toISOString(),
+			message: { role: "user", content: `Recent active turn #${k + 1}`, timestamp: ts },
+		});
+		parentId = uId;
+
+		const aId = nextId("a");
+		pushLine({
+			type: "message",
+			id: aId,
+			parentId,
+			timestamp: new Date(ts + 250).toISOString(),
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: `Recent active answer #${k + 1}.` }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 4000,
+					output: 120,
+					cacheRead: 24_000,
+					cacheWrite: 0,
+					totalTokens: 28_120,
+					cost: { input: 0.012, output: 0.003, cacheRead: 0.007, cacheWrite: 0, total: 0.022 },
+				},
+				stopReason: "stop",
+				timestamp: ts + 250,
+			},
+		});
+		parentId = aId;
+	}
+
+	writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+	const bytes = statSync(filePath).size;
+	return { entries: lines.length - 1, bytes };
+}
+
+function generateSkillsAndThemes(skillsDir, themesDir, count) {
+	rmSync(skillsDir, { recursive: true, force: true });
+	rmSync(themesDir, { recursive: true, force: true });
+	mkdirSync(skillsDir, { recursive: true });
+	mkdirSync(themesDir, { recursive: true });
+
+	// Body > 10 KiB tests the 4 KiB head-only skill frontmatter read fast path.
+	const bodyPadding = `${"Detailed reference guidance for synthetic benchmark skill execution and verification.\n".repeat(140)}`;
+	for (let i = 0; i < count; i++) {
+		const slug = `bench-skill-${String(i + 1).padStart(3, "0")}`;
+		const dir = join(skillsDir, slug);
+		mkdirSync(dir, { recursive: true });
+		const frontmatter =
+			i % 3 === 0
+				? `---\nname: ${slug}\ndescription: |\n  Synthetic multi-line skill #${i + 1} for startup frontmatter benchmarking.\n  Verifies block scalar handling without loading yaml.\nmetadata:\n  version: "1.0.${i % 10}"\n  priority: ${i + 1}\n---\n`
+				: `---\nname: ${slug}\ndescription: "Synthetic skill #${i + 1} covering build, test, and profiling workflows."\n---\n`;
+		writeFileSync(join(dir, "SKILL.md"), `${frontmatter}\n# ${slug}\n\n${bodyPadding}`, "utf8");
+	}
+
+	// Derive 3 valid themes from the repository's built-in dark theme so both upstream ajv and
+	// the fork's zero-dependency theme validator accept them with zero diagnostics.
+	const baseThemePath = resolve(__dirname, "../packages/coding-agent/src/modes/interactive/theme/dark.json");
+	const baseTheme = JSON.parse(readFileSync(baseThemePath, "utf8"));
+	for (let i = 1; i <= 3; i++) {
+		const themeObj = {
+			...baseTheme,
+			name: `bench-theme-${i}`,
+		};
+		writeFileSync(join(themesDir, `bench-theme-${i}.json`), `${JSON.stringify(themeObj, null, 2)}\n`, "utf8");
+	}
+
+	return { skills: count, themes: 3 };
+}
+
 const opts = parseArgs(process.argv.slice(2));
 const workspaceDir = join(opts.outDir, "workspace");
 const giantPath = join(opts.outDir, `giant-session-${opts.giantMb}mb.jsonl`);
+const uncompactedPath = join(opts.outDir, `uncompacted-session-${opts.uncompactedMb}mb.jsonl`);
 const resumeDir = join(opts.outDir, `resume-${opts.resumeSessions}`);
-const manifestPath = join(opts.outDir, `manifest-${opts.giantMb}mb-${opts.resumeSessions}.json`);
+const skillsDir = join(opts.outDir, `skills-${opts.skillsCount}`);
+const themesDir = join(opts.outDir, "themes-3");
+const manifestPath = join(
+	opts.outDir,
+	`manifest-${opts.giantMb}mb-${opts.uncompactedMb}mb-${opts.resumeSessions}-${opts.skillsCount}.json`,
+);
+const legacyManifestPath = join(opts.outDir, `manifest-${opts.giantMb}mb-${opts.resumeSessions}.json`);
 
 mkdirSync(workspaceDir, { recursive: true });
 
-if (!opts.force && existsSync(manifestPath) && existsSync(giantPath) && existsSync(resumeDir)) {
-	const existing = JSON.parse(await import("node:fs").then((m) => m.readFileSync(manifestPath, "utf8")));
+if (
+	!opts.force &&
+	existsSync(manifestPath) &&
+	existsSync(giantPath) &&
+	existsSync(uncompactedPath) &&
+	existsSync(resumeDir) &&
+	existsSync(skillsDir) &&
+	existsSync(themesDir)
+) {
+	const existing = JSON.parse(readFileSync(manifestPath, "utf8"));
 	console.log(JSON.stringify(existing, null, 2));
 	process.exit(0);
 }
 
 const t0 = performance.now();
 const giant = generateGiantSession(giantPath, opts.giantMb, workspaceDir);
+const uncompacted = generateUncompactedSession(uncompactedPath, opts.uncompactedMb, workspaceDir);
 const resume = generateResumeDir(resumeDir, opts.resumeSessions, workspaceDir);
+const assets = generateSkillsAndThemes(skillsDir, themesDir, opts.skillsCount);
 const elapsedMs = +(performance.now() - t0).toFixed(1);
 
 const manifest = {
 	outDir: opts.outDir,
+	manifestPath,
 	workspaceDir,
 	giantSessionPath: giantPath,
 	giantEntries: giant.entries,
 	giantBytes: giant.bytes,
 	giantMb: +(giant.bytes / 1048576).toFixed(1),
+	uncompactedSessionPath: uncompactedPath,
+	uncompactedEntries: uncompacted.entries,
+	uncompactedBytes: uncompacted.bytes,
+	uncompactedMb: +(uncompacted.bytes / 1048576).toFixed(1),
 	resumeDir,
 	resumeSessions: resume.sessions,
 	resumeBytes: resume.totalBytes,
 	resumeMb: +(resume.totalBytes / 1048576).toFixed(1),
+	skillsDir,
+	skillsCount: assets.skills,
+	themesDir,
+	themesCount: assets.themes,
 	generatedMs: elapsedMs,
 };
 
 writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+if (opts.uncompactedMb === DEFAULT_UNCOMPACTED_MB && opts.skillsCount === DEFAULT_SKILLS_COUNT) {
+	writeFileSync(legacyManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+}
 console.log(JSON.stringify(manifest, null, 2));

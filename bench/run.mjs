@@ -7,11 +7,39 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as nodeModule from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
+
+async function probeNativeActive(paths) {
+	const modPath = path.join(paths.agent, "core/native-session-scanner.js");
+	if (!fs.existsSync(modPath)) return false;
+	try {
+		const mod = await importFrom(modPath);
+		if (typeof mod.isNativeSessionScannerEnabled !== "function" || !mod.isNativeSessionScannerEnabled()) {
+			return false;
+		}
+		if (typeof mod.scanSessionInfosNativeBatch !== "function") return true;
+		const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-probe-"));
+		const probeFile = path.join(probeDir, "probe.jsonl");
+		try {
+			fs.writeFileSync(
+				probeFile,
+				`${JSON.stringify({ type: "session", version: 3, id: "probe-1", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/" })}\n`,
+				"utf8",
+			);
+			const batch = await mod.scanSessionInfosNativeBatch([probeFile]);
+			return Array.isArray(batch) && batch.length === 1;
+		} finally {
+			fs.rmSync(probeDir, { recursive: true, force: true });
+		}
+	} catch {
+		return false;
+	}
+}
 
 function sha256(str) {
 	return createHash("sha256").update(str).digest("hex").slice(0, 16);
@@ -23,6 +51,12 @@ function runGc() {
 	} else if (typeof globalThis.gc === "function") {
 		globalThis.gc();
 	}
+}
+
+async function settleGc() {
+	runGc();
+	await new Promise((r) => setTimeout(r, 50));
+	runGc();
 }
 
 function getProcessMemory(pid) {
@@ -100,6 +134,7 @@ async function runWorker(rootArg, workload, fixturesJson) {
 
 	if (workload === "B1_session_open_giant") {
 		const sessionPath = fixtures.giantSessionPath;
+		const nativeActive = await probeNativeActive(paths);
 		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
 		const { addUsageToTotals, createUsageTotals } = await importFrom(path.join(paths.agent, "core/usage-totals.js"));
 
@@ -130,8 +165,7 @@ async function runWorker(rootArg, workload, fixturesJson) {
 		const cpuDelta = process.cpuUsage(cpu0);
 		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
 
-		runGc();
-		await new Promise((r) => setTimeout(r, 50));
+		await settleGc();
 		const mem = getProcessMemory(process.pid);
 
 		// Equivalence check runs AFTER memory measurement so rehydrating cold samples does not skew RSS.
@@ -170,11 +204,13 @@ async function runWorker(rootArg, workload, fixturesJson) {
 			physMb: mem.physMb,
 			peakMb: mem.peakMb,
 			coldEntries: typeof sm.getColdEntryCount === "function" ? sm.getColdEntryCount() : 0,
+			nativeActive,
 			eqHash: sha256(eqPayload),
 		};
 	}
 
 	if (workload === "B2_resume_session_list") {
+		const nativeActive = await probeNativeActive(paths);
 		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
 		const resumeDir = fixtures.resumeDir;
 		const cwd = fixtures.workspaceDir ?? "/workspace/synthetic-project";
@@ -202,6 +238,7 @@ async function runWorker(rootArg, workload, fixturesJson) {
 			sessions: normalized.length,
 			totalMs: +totalMs.toFixed(1),
 			cpuMs: +cpuMs.toFixed(1),
+			nativeActive,
 			eqHash: sha256(JSON.stringify(normalized)),
 		};
 	}
@@ -384,6 +421,8 @@ async function runWorker(rootArg, workload, fixturesJson) {
 			"\x1b]8;;https://example.com/docs/path\x07\x1b[36mClick here for documentation\x1b[0m\x1b]8;;\x07 — with umlauts äöüß, emoji 🚀, and CJK 日本語テスト!",
 			"  \x1b[32m+  const result = computeDelta(previousLines, nextLines, viewportTop);\x1b[0m",
 			"\tIndented\tline\twith\ttabs\tand\x1b[1m bold \x1b[22msegments across 100 characters of terminal width padding.",
+			"Ελληνικά & Кириллица: \x1b[36mПривет мир\x1b[0m — тест переноса строк с ANSI и \x1b[1mжирным\x1b[22m текстом для проверки.",
+			"Malformed \x1b[?25ltext\x1b[31m red\x1b[0m and \x1b]8;;X\x07link\x1b]8;;\x07 trailing words after escape sequences.",
 		];
 
 		const cpu0 = process.cpuUsage();
@@ -535,6 +574,12 @@ async function runWorker(rootArg, workload, fixturesJson) {
 
 	if (workload === "B8_startup_and_highlight") {
 		const emptyAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bench-agent-"));
+		const prevHome = process.env.HOME;
+		const prevXdg = process.env.XDG_CONFIG_HOME;
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.HOME = emptyAgentDir;
+		process.env.XDG_CONFIG_HOME = path.join(emptyAgentDir, ".config");
+		process.env.PI_CODING_AGENT_DIR = path.join(emptyAgentDir, ".pi/agent");
 		try {
 			const cpu0 = process.cpuUsage();
 			const t0 = performance.now();
@@ -556,8 +601,7 @@ async function runWorker(rootArg, workload, fixturesJson) {
 			const cpuDelta = process.cpuUsage(cpu0);
 			const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
 
-			runGc();
-			await new Promise((r) => setTimeout(r, 50));
+			await settleGc();
 			const mem = getProcessMemory(process.pid);
 
 			// Verify identical highlighting output for both an eager and a deferred grammar.
@@ -581,12 +625,19 @@ async function runWorker(rootArg, workload, fixturesJson) {
 				eqHash: sha256(`${tsOut}\n---\n${yamlOut}`),
 			};
 		} finally {
+			if (prevHome === undefined) delete process.env.HOME;
+			else process.env.HOME = prevHome;
+			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = prevXdg;
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			fs.rmSync(emptyAgentDir, { recursive: true, force: true });
 		}
 	}
 
 	if (workload === "B9_cli_version") {
 		const cliPath = path.join(paths.agent, "cli.js");
+		const bundleCliPath = path.join(paths.agent, "bundle/cli.js");
 		const env = {
 			...process.env,
 			PI_OFFLINE: "1",
@@ -594,20 +645,34 @@ async function runWorker(rootArg, workload, fixturesJson) {
 			PI_SKIP_VERSION_CHECK: "1",
 			NODE_PATH: paths.nodeModules,
 		};
-		// Warmup once, then take median of 5 cold subprocess spawns.
-		execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8", env });
-		const times = [];
-		let out = "";
-		for (let i = 0; i < 5; i++) {
-			const t0 = performance.now();
-			out = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8", env }).trim();
-			times.push(+(performance.now() - t0).toFixed(2));
+		const measureEntry = (entryPath) => {
+			execFileSync(process.execPath, [entryPath, "--version"], { encoding: "utf8", env });
+			const times = [];
+			let out = "";
+			for (let i = 0; i < 5; i++) {
+				const t0 = performance.now();
+				out = execFileSync(process.execPath, [entryPath, "--version"], { encoding: "utf8", env }).trim();
+				times.push(+(performance.now() - t0).toFixed(2));
+			}
+			times.sort((a, b) => a - b);
+			return { medianMs: times[Math.floor(times.length / 2)], out };
+		};
+		const unbundled = measureEntry(cliPath);
+		let bundleMedianMs = null;
+		let bundleOut = unbundled.out;
+		if (fs.existsSync(bundleCliPath)) {
+			const bundled = measureEntry(bundleCliPath);
+			bundleMedianMs = bundled.medianMs;
+			bundleOut = bundled.out;
+			if (bundleOut !== unbundled.out) {
+				throw new Error(`Bundled --version mismatch: ${unbundled.out} vs ${bundleOut}`);
+			}
 		}
-		times.sort((a, b) => a - b);
 		return {
 			workload,
-			medianMs: times[Math.floor(times.length / 2)],
-			eqHash: sha256(out),
+			medianMs: unbundled.medianMs,
+			bundleMedianMs,
+			eqHash: sha256(unbundled.out),
 		};
 	}
 
@@ -768,6 +833,520 @@ async function runWorker(rootArg, workload, fixturesJson) {
 		};
 	}
 
+	if (workload === "B13_uncompacted_active_session") {
+		const sessionPath = fixtures.uncompactedSessionPath;
+		const nativeActive = await probeNativeActive(paths);
+		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
+		const { ToolExecutionComponent } = await importFrom(
+			path.join(paths.agent, "modes/interactive/components/tool-execution.js"),
+		);
+		const { initTheme } = await importFrom(path.join(paths.agent, "modes/interactive/theme/theme.js"));
+		initTheme("dark");
+
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		const sm = SessionManager.open(sessionPath);
+		const openMs = performance.now() - t0;
+		const tCtx = performance.now();
+		const ctx = sm.buildSessionContext();
+		const buildContextMs = performance.now() - tCtx;
+		const totalMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		await settleGc();
+		const mem = getProcessMemory(process.pid);
+		const coldEntries = typeof sm.getColdEntryCount === "function" ? sm.getColdEntryCount() : 0;
+
+		// Verify persisted ToolExecutionComponent rendering and lossless cold rehydration AFTER memory capture.
+		const dummyTui = { requestRender() {} };
+		const branch = sm.getBranch();
+		const toolEntries = branch.filter((e) => e.type === "message" && e.message.role === "toolResult");
+		const pickIndices = [
+			0,
+			10,
+			50,
+			150,
+			300,
+			Math.max(0, toolEntries.length - 5),
+			Math.max(0, toolEntries.length - 1),
+		].filter((idx, pos, arr) => idx < toolEntries.length && arr.indexOf(idx) === pos);
+
+		const renderedTools = [];
+		for (const idx of pickIndices) {
+			const entry = toolEntries[idx];
+			const msg = entry.message;
+			const row = new ToolExecutionComponent(
+				msg.toolName,
+				msg.toolCallId,
+				{ path: `src/active-${idx}.ts` },
+				{ showImages: false },
+				undefined,
+				dummyTui,
+				fixtures.workspaceDir ?? "/",
+			);
+			if (typeof row.updateResultFromMessage === "function") row.updateResultFromMessage(msg);
+			else row.updateResult(msg);
+			renderedTools.push(row.render(100).join("\n"));
+		}
+
+		const sampleIds = [0, 25, 250, 600, branch.length - 1]
+			.filter((i) => i >= 0 && i < branch.length)
+			.map((i) => branch[i].id);
+		const samples = sampleIds.map((id) => JSON.stringify(sm.getEntry(id)));
+		const eqPayload = JSON.stringify({
+			entryCount: sm.getEntryCount(),
+			branchLen: branch.length,
+			activeCtxHash: sha256(JSON.stringify(ctx)),
+			renderedToolsHash: sha256(renderedTools.join("\n===\n")),
+			samplesHash: sha256(samples.join("\n")),
+		});
+
+		return {
+			workload,
+			openMs: +openMs.toFixed(1),
+			buildContextMs: +buildContextMs.toFixed(1),
+			totalMs: +totalMs.toFixed(1),
+			cpuMs: +cpuMs.toFixed(1),
+			rssMb: mem.rssMb,
+			heapMb: mem.heapMb,
+			physMb: mem.physMb,
+			peakMb: mem.peakMb,
+			coldEntries,
+			nativeActive,
+			eqHash: sha256(eqPayload),
+		};
+	}
+
+	if (workload === "B14_idle_reclamation_and_caches") {
+		const { SessionManager } = await importFrom(path.join(paths.agent, "core/session-manager.js"));
+		const { AssistantMessageComponent } = await importFrom(
+			path.join(paths.agent, "modes/interactive/components/assistant-message.js"),
+		);
+		const { initTheme, getMarkdownTheme } = await importFrom(path.join(paths.agent, "modes/interactive/theme/theme.js"));
+		const tuiMod = await importFrom(path.join(paths.tui, "index.js"));
+		const imageMod = await importFrom(path.join(paths.tui, "components/image.js"));
+		const { setCapabilities, setCellDimensions, resetCapabilitiesCache } = tuiMod;
+		const { Image, setImageTranscoder, clearImageCache } = imageMod;
+
+		initTheme("dark");
+		const mdTheme = getMarkdownTheme();
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+
+		const sm = SessionManager.open(fixtures.uncompactedSessionPath);
+		const coldEntriesBefore = typeof sm.getColdEntryCount === "function" ? sm.getColdEntryCount() : 0;
+		const branch = sm.getBranch();
+		// Read 80 older entries to populate cold-entry read caches and warm objects.
+		const coldSampleIds = [];
+		for (let i = 0; i < Math.min(80, branch.length); i++) {
+			const e = sm.getEntry(branch[i].id);
+			if (e?.type === "message" && e.message.role === "toolResult") {
+				void e.message.content;
+				if (coldSampleIds.length < 5) coldSampleIds.push(e.id);
+			}
+		}
+
+		// Create and render 220 assistant message components (exceeding the 200-component idle trim threshold).
+		const components = [];
+		const preEvictRenders = new Map();
+		const checkCompIndices = [0, 40, 100, 180, 219];
+		for (let i = 0; i < 220; i++) {
+			const msg = {
+				role: "assistant",
+				content: [
+					{
+						type: "text",
+						text: `## Idle Eviction Section ${i}\n\nParagraph with **bold** and \`code_${i}\`.\n\n\`\`\`ts\nexport const v_${i} = ${i};\n\`\`\`\n`,
+					},
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 100,
+					output: 40,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 140,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 1_760_300_000_000 + i * 1000,
+			};
+			const comp = new AssistantMessageComponent(msg, false, mdTheme);
+			const lines = comp.render(100);
+			if (checkCompIndices.includes(i)) preEvictRenders.set(i, lines.join("\n"));
+			components.push(comp);
+		}
+
+		// Exercise pngCache bounding with 32 unique ~256 KiB transcoded payloads (exceeding 16-entry / 16 MiB cap).
+		const pngHeader = Buffer.alloc(24);
+		pngHeader.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+		pngHeader.writeUInt32BE(20, 16);
+		pngHeader.writeUInt32BE(20, 20);
+		const pngPadding = "A".repeat(262_144);
+		const pngBase = pngHeader.toString("base64");
+		let transcoderCalls = 0;
+		setImageTranscoder((src) => {
+			transcoderCalls++;
+			return `${pngBase}${pngPadding}${src.slice(0, 8)}`;
+		});
+		const imageSources = Array.from({ length: 32 }, (_, i) => `jpeg-src-${String(i).padStart(4, "0")}-${"Z".repeat(512)}`);
+		for (const src of imageSources) {
+			new Image(src, "image/jpeg", { fallbackColor: (s) => s }).render(80);
+		}
+		const callsAfter32 = transcoderCalls;
+		new Image(imageSources[0], "image/jpeg", { fallbackColor: (s) => s }).render(80);
+		const imageCacheBounded = transcoderCalls > callsAfter32;
+
+		await settleGc();
+		const beforeMem = getProcessMemory(process.pid);
+
+		// Run idle reclamation steps (gracefully no-op on upstream where methods do not exist).
+		const cpu0 = process.cpuUsage();
+		const t0 = performance.now();
+		if (typeof clearImageCache === "function") clearImageCache();
+		if (typeof sm.releaseIdleCaches === "function") sm.releaseIdleCaches();
+		if (typeof sm.dehydrateOlderActiveEntries === "function") sm.dehydrateOlderActiveEntries(32);
+		for (let i = 0; i < components.length - 16; i++) {
+			if (typeof components[i].evictRenderCache === "function") components[i].evictRenderCache();
+		}
+		const reclaimMs = performance.now() - t0;
+		const cpuDelta = process.cpuUsage(cpu0);
+		const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+		await settleGc();
+		const afterMem = getProcessMemory(process.pid);
+		const coldEntriesAfter = typeof sm.getColdEntryCount === "function" ? sm.getColdEntryCount() : 0;
+
+		// Re-render evicted components & re-read cold entries to prove bit-exact output equivalence.
+		let rerenderIdentical = true;
+		const postEvictRenders = [];
+		for (const idx of checkCompIndices) {
+			const rendered = components[idx].render(100).join("\n");
+			if (rendered !== preEvictRenders.get(idx)) rerenderIdentical = false;
+			postEvictRenders.push(rendered);
+		}
+		const rehydratedCold = coldSampleIds.map((id) => JSON.stringify(sm.getEntry(id)));
+
+		setImageTranscoder(undefined);
+		resetCapabilitiesCache();
+
+		return {
+			workload,
+			reclaimMs: +reclaimMs.toFixed(2),
+			cpuMs: +cpuMs.toFixed(2),
+			beforeHeapMb: beforeMem.heapMb,
+			afterHeapMb: afterMem.heapMb,
+			beforePhysMb: beforeMem.physMb,
+			afterPhysMb: afterMem.physMb,
+			heapDropMb: +(beforeMem.heapMb - afterMem.heapMb).toFixed(1),
+			coldEntriesBefore,
+			coldEntriesAfter,
+			imageCacheBounded,
+			rerenderIdentical,
+			eqHash: sha256(`${postEvictRenders.join("\n===\n")}\n###\n${rehydratedCold.join("\n")}`),
+		};
+	}
+
+	if (workload === "B15_tui_50k_alloc_churn") {
+		const { TuiMainScreen, Container, Text, CURSOR_MARKER } = await importFrom(path.join(paths.tui, "index.js"));
+		const COLUMNS = 100;
+		const ROWS = 40;
+		const TARGET_LINES = 50_000;
+		const WARMUP = 15;
+		const FRAMES = 120;
+
+		const hasher = createHash("sha256");
+		let captureHash = false;
+		const term = {
+			columns: COLUMNS,
+			rows: ROWS,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write(d) {
+				if (captureHash) hasher.update(d);
+			},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+
+		class EditorSim {
+			constructor() {
+				this.text = "";
+				this.cachedText = undefined;
+				this.cachedLines = undefined;
+			}
+			append(ch) {
+				this.text += ch;
+			}
+			invalidate() {
+				this.cachedText = undefined;
+				this.cachedLines = undefined;
+			}
+			render(width) {
+				if (this.cachedLines && this.cachedText === this.text) return this.cachedLines;
+				const border = `\x1b[90m${"─".repeat(Math.max(1, width - 2))}\x1b[39m`;
+				this.cachedText = this.text;
+				this.cachedLines = [border, ` > ${this.text.slice(-(width - 10))}${CURSOR_MARKER}`, border];
+				return this.cachedLines;
+			}
+		}
+
+		const tui = new TuiMainScreen(term, false, "/tmp/pi-tui-bench-50k");
+		const transcript = new Container();
+		let linesCount = 0;
+		for (let i = 0; linesCount < TARGET_LINES; i++) {
+			const text =
+				i % 3 === 0
+					? `\x1b[1m\x1b[36muser ${i}\x1b[39m\x1b[22m message with some \x1b[33mstyled\x1b[39m content`
+					: `assistant ${i} reply: ${"plain response text with words and Привет мир → arrows ".repeat(4)}`;
+			const child = new Text(text, 1, 0);
+			transcript.addChild(child);
+			linesCount += child.render(COLUMNS).length;
+		}
+		const streaming = new Text("", 1, 0);
+		const status = new Text("", 1, 0);
+		const editor = new EditorSim();
+		tui.addChild(transcript);
+		tui.addChild(streaming);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.start();
+		const renderFrame = () => (typeof tui.renderNow === "function" ? tui.renderNow() : tui.doRender());
+		renderFrame();
+
+		// Use V8's sampling heap profiler under Node.js for noise-free KiB/frame allocation churn.
+		let inspectorSession = null;
+		if (!process.versions.bun) {
+			try {
+				const { Session } = await import("node:inspector/promises");
+				inspectorSession = new Session();
+				inspectorSession.connect();
+			} catch {
+				inspectorSession = null;
+			}
+		}
+		const sumProfile = (node) => {
+			let total = node.selfSize ?? 0;
+			for (const child of node.children ?? []) total += sumProfile(child);
+			return total;
+		};
+
+		const runScenario = async (stepFn) => {
+			captureHash = false;
+			for (let i = 0; i < WARMUP; i++) {
+				stepFn(i);
+				renderFrame();
+			}
+			// Pass 1: clean timing & terminal-byte equivalence hash without heap-profiler overhead.
+			captureHash = true;
+			const cpu0 = process.cpuUsage();
+			const t0 = performance.now();
+			for (let i = 0; i < FRAMES; i++) {
+				stepFn(WARMUP + i);
+				renderFrame();
+			}
+			const elapsedMs = performance.now() - t0;
+			const cpuDelta = process.cpuUsage(cpu0);
+			captureHash = false;
+
+			// Pass 2: V8 sampling heap profiler pass for noise-free KiB/frame allocation churn.
+			let kibPerFrame = null;
+			if (inspectorSession) {
+				const SAMPLE_FRAMES = 60;
+				await inspectorSession.post("HeapProfiler.startSampling", {
+					samplingInterval: 4096,
+					includeObjectsCollectedByMajorGC: true,
+					includeObjectsCollectedByMinorGC: true,
+				});
+				for (let i = 0; i < SAMPLE_FRAMES; i++) {
+					stepFn(WARMUP + FRAMES + i);
+					renderFrame();
+				}
+				const { profile } = await inspectorSession.post("HeapProfiler.stopSampling");
+				kibPerFrame = +(sumProfile(profile.head) / SAMPLE_FRAMES / 1024).toFixed(1);
+			}
+			return {
+				elapsedMs,
+				msPerFrame: +(elapsedMs / FRAMES).toFixed(3),
+				cpuMs: (cpuDelta.user + cpuDelta.system) / 1000,
+				kibPerFrame,
+			};
+		};
+
+		const spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+		const loaderRes = await runScenario((i) => status.setText(`${spinner[i % spinner.length]} Working...`));
+		const editorRes = await runScenario((i) => editor.append(String.fromCharCode(97 + (i % 26))));
+		let answer = "";
+		const streamRes = await runScenario((i) => {
+			answer += `word${i} more text `;
+			streaming.setText(answer);
+		});
+
+		if (inspectorSession) inspectorSession.disconnect();
+		runGc();
+		const retainedHeapMb = +(process.memoryUsage().heapUsed / 1048576).toFixed(1);
+		tui.stop();
+
+		const totalMs = loaderRes.elapsedMs + editorRes.elapsedMs + streamRes.elapsedMs;
+		const cpuMs = loaderRes.cpuMs + editorRes.cpuMs + streamRes.cpuMs;
+		const allocatedKiBPerFrame =
+			loaderRes.kibPerFrame !== null && editorRes.kibPerFrame !== null && streamRes.kibPerFrame !== null
+				? +((loaderRes.kibPerFrame + editorRes.kibPerFrame + streamRes.kibPerFrame) / 3).toFixed(1)
+				: null;
+
+		return {
+			workload,
+			transcriptLines: linesCount,
+			totalMs: +totalMs.toFixed(2),
+			msPerFrame: +(totalMs / (FRAMES * 3)).toFixed(3),
+			loaderMsPerFrame: loaderRes.msPerFrame,
+			editorMsPerFrame: editorRes.msPerFrame,
+			streamMsPerFrame: streamRes.msPerFrame,
+			cpuMs: +cpuMs.toFixed(2),
+			allocatedKiBPerFrame,
+			loaderKiB: loaderRes.kibPerFrame,
+			editorKiB: editorRes.kibPerFrame,
+			streamKiB: streamRes.kibPerFrame,
+			retainedHeapMb,
+			eqHash: hasher.digest("hex").slice(0, 16),
+		};
+	}
+
+	if (workload === "B16_startup_skills_and_lazy_modules") {
+		const loadedUrls = new Set();
+		const moduleTrackingSupported = typeof nodeModule.registerHooks === "function";
+		if (moduleTrackingSupported) {
+			nodeModule.registerHooks({
+				resolve(specifier, context, nextResolve) {
+					const res = nextResolve(specifier, context);
+					if (res?.url) loadedUrls.add(res.url);
+					return res;
+				},
+			});
+		}
+
+		const emptyAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bench-skills-"));
+		const prevHome = process.env.HOME;
+		const prevXdg = process.env.XDG_CONFIG_HOME;
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.HOME = emptyAgentDir;
+		process.env.XDG_CONFIG_HOME = path.join(emptyAgentDir, ".config");
+		process.env.PI_CODING_AGENT_DIR = path.join(emptyAgentDir, ".pi/agent");
+		try {
+			const cpu0 = process.cpuUsage();
+			const t0 = performance.now();
+			const { DefaultResourceLoader } = await importFrom(path.join(paths.agent, "index.js"));
+			const syntaxMod = await importFrom(path.join(paths.agent, "utils/syntax-highlight.js"));
+			const mermaidMod = await importFrom(path.join(paths.agent, "modes/interactive/components/mermaid.js"));
+
+			const loader = new DefaultResourceLoader({
+				cwd: emptyAgentDir,
+				agentDir: emptyAgentDir,
+				additionalSkillPaths: [fixtures.skillsDir],
+				additionalThemePaths: [fixtures.themesDir],
+				noExtensions: true,
+				noPromptTemplates: true,
+				noContextFiles: true,
+			});
+			await loader.reload();
+
+			if (typeof syntaxMod.enableLazyHighlightLanguagesIfAvailable === "function") {
+				syntaxMod.enableLazyHighlightLanguagesIfAvailable();
+			} else {
+				await syntaxMod.loadAllHighlightLanguages();
+			}
+
+			// Exercise Mermaid transformer fast-exit on normal non-Mermaid Markdown.
+			const plainMd = "## Performance Check\n\nSome prose with **bold**, `inline_code`, and no diagrams.\n";
+			const mermaidTransform = mermaidMod.createMermaidMarkdownTransformer({ getMode: () => "streaming" });
+			const transformedMd = mermaidTransform(plainMd, {
+				messageType: "assistant",
+				isStreaming: true,
+				availableWidth: 100,
+			});
+
+			const startupMs = performance.now() - t0;
+			const cpuDelta = process.cpuUsage(cpu0);
+			const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+
+			// Snapshot loaded external modules BEFORE triggering deferred yaml grammar highlighting.
+			const req = nodeModule.createRequire(import.meta.url);
+			const allLoadedPaths = [...loadedUrls, ...Object.keys(req.cache ?? {})];
+			const forbiddenChecks = [
+				{ name: "yaml", re: /\/node_modules\/yaml\// },
+				{ name: "semver", re: /\/node_modules\/semver\// },
+				{ name: "diff", re: /\/node_modules\/diff\// },
+				{ name: "ajv", re: /\/node_modules\/ajv\// },
+				{ name: "lovely-mermaid", re: /\/node_modules\/lovely-mermaid\// },
+				{ name: "hljs-yaml-eager", re: /\/node_modules\/highlight\.js\/lib\/languages\/yaml\./ },
+			];
+			const forbiddenLoadedModules = moduleTrackingSupported
+				? forbiddenChecks.filter((chk) => allLoadedPaths.some((p) => chk.re.test(p))).map((chk) => chk.name)
+				: null;
+
+			await settleGc();
+			const mem = getProcessMemory(process.pid);
+
+			// Verify identical skill metadata, themes, Mermaid transform, and syntax highlight output.
+			const skills = loader.getSkills().skills;
+			const themes = loader.getThemes().themes;
+			const theme = {
+				keyword: (s) => `<k>${s}</k>`,
+				attr: (s) => `<a>${s}</a>`,
+				string: (s) => `<s>${s}</s>`,
+				number: (s) => `<n>${s}</n>`,
+			};
+			const tsOut = syntaxMod.highlight("export const answer = 42;", { language: "typescript", theme });
+			const yamlOut = syntaxMod.highlight("service: pi\nport: 8080\n", { language: "yaml", theme });
+
+			const eqPayload = JSON.stringify({
+				skills: skills
+					.map((s) => ({ name: s.name, description: s.description }))
+					.sort((a, b) => a.name.localeCompare(b.name)),
+				themes: themes.map((t) => t.name).sort(),
+				transformedMd,
+				tsOut,
+				yamlOut,
+			});
+
+			return {
+				workload,
+				startupMs: +startupMs.toFixed(1),
+				cpuMs: +cpuMs.toFixed(1),
+				rssMb: mem.rssMb,
+				heapMb: mem.heapMb,
+				physMb: mem.physMb,
+				peakMb: mem.peakMb,
+				skillsLoaded: skills.length,
+				themesLoaded: themes.length,
+				moduleTrackingSupported,
+				forbiddenCount: forbiddenLoadedModules ? forbiddenLoadedModules.length : null,
+				forbiddenLoadedModules,
+				eqHash: sha256(eqPayload),
+			};
+		} finally {
+			if (prevHome === undefined) delete process.env.HOME;
+			else process.env.HOME = prevHome;
+			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = prevXdg;
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			fs.rmSync(emptyAgentDir, { recursive: true, force: true });
+		}
+	}
+
 	throw new Error(`Unknown workload: ${workload}`);
 }
 
@@ -784,6 +1363,10 @@ export const ALL_WORKLOADS = [
 	"B10_json_repair",
 	"B11_highlight_stream",
 	"B12_fuzzy_and_diff",
+	"B13_uncompacted_active_session",
+	"B14_idle_reclamation_and_caches",
+	"B15_tui_50k_alloc_churn",
+	"B16_startup_skills_and_lazy_modules",
 ];
 
 if (process.argv[2] === "--worker") {
