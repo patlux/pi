@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build (e.g., v1.9.0-perf.1)'
+        description: 'Tag to build (e.g., v1.10.0-perf.1)'
         required: true
         type: string
       source_ref:

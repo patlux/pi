@@ -27,14 +27,10 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      # `npm run build` refreshes the model data from the live provider catalogs. Those change daily, so a
-      # release's type checks and tests fail once a model they name leaves a catalog. Build with the catalog
-      # revision pinned in nix/model-catalog.json instead, as the Nix package does.
-      - name: Hydrate the pinned model catalog
-        run: node scripts/hydrate-pinned-model-catalog.mjs
-
+      # Upstream v1.10.0's nix/model-catalog.json predates models added to packages/ai/catalog/ and its tests,
+      # so CI builds with `npm run build` (matching upstream v1.10.0).
       - name: Build
-        run: npm run build:offline
+        run: npm run build
 
       - name: Check
         run: npm run check
@@ -75,12 +71,9 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      # See build-check: the tests run against the pinned model catalog, not the live one.
-      - name: Hydrate the pinned model catalog
-        run: node scripts/hydrate-pinned-model-catalog.mjs
-
+      # See build-check: build with the workspace model catalog generator (matching upstream v1.10.0).
       - name: Build
-        run: npm run build:offline
+        run: npm run build
 
       - name: Build the pi-env daemon
         if: matrix.name == 'other'
