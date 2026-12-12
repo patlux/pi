@@ -3,7 +3,7 @@
 - **Upstream repository:** `https://github.com/earendil-works/pi`
 - **Integrated upstream release:** `v1.10.0` (`23b38e60d3506a7fefc2b31db65e680f4d7a8350`)
 - **Scope:** Performance and memory efficiency only. No custom policy changes, no custom providers, no personal integrations. The one API addition is the root export of `prepareCompaction` / `CompactionPreparation` (see the inventory).
-- **Compatibility contract:** 100% behavioral equivalence with upstream `v1.10.0`, verified by SHA-256 output hashes across all 12 workloads in [`bench/compare.mjs`](bench/compare.mjs) and by keeping the upstream test suites green.
+- **Compatibility contract:** 100% behavioral equivalence with upstream `v1.10.0`, verified by SHA-256 output hashes across all 16 workloads in [`bench/compare.mjs`](bench/compare.mjs) / [`bench/validate.mjs`](bench/validate.mjs) and by keeping the upstream test suites green.
 
 ## Optimization inventory
 
@@ -31,6 +31,9 @@
 - `packages/coding-agent/test/chat-performance.test.ts` (21 tests)
 - `packages/coding-agent/test/interactive-mode-extension-dialogs.test.ts` (one added test: the embedded spinner pauses behind a dialog)
 - `scripts/hydrate-pinned-model-catalog.test.mjs` (4 tests)
+- `scripts/bench-budgets.test.mjs` (7 tests covering structural/relative gates, `UPSTREAM_CAUGHT_UP`, regression, and noisy-host handling)
+- `bench/validate.mjs --profile ci` (runs in CI as `bench-check`: verifies all 16 workloads' SHA-256 equivalence and deterministic structural/memory/lazy-module/allocation-churn gates against upstream)
+- `bench/pty-bench.mjs` (automated real-PTY standalone binary benchmark with physical-footprint peak/steady budgets)
 - `scripts/smoke-test-fork-binary.mjs` (verifies lazy HTML export with cold-entry rehydration, RPC cold-session open, and embedded syntax highlighting in compiled standalone binaries and bundled Node CLI)
 - Upstream test suites: `packages/tui`, `packages/ai`, `packages/agent`, `packages/mcp`, `packages/coding-agent`, `test:scripts`, plus `npm run check` (`biome`, pinned deps, runtime deps, ts-imports, entry-graphs, install-lock, `tsc --noEmit`, browser smoke).
 
@@ -45,5 +48,5 @@ Upstream `v1.10.0` added models to `packages/ai/catalog/` and `packages/ai/test/
 1. Fetch the new upstream release tag (e.g. `git fetch upstream tag v1.10.0`).
 2. Create a clean worktree from the new upstream tag and cherry-pick or rebase the fork commits in order (`perf(tui)`, `perf(coding-agent)` session engine, `perf(coding-agent)` UI/lazy loading, Phase 4/5 optimizations, idle and active-session memory, `chore` workflows/docs/bench).
 3. Drop any commit or hunk that upstream has already adopted, and remove workflows upstream added that need upstream's secrets or infrastructure.
-4. Run `npm ci --ignore-scripts`, `npm run build`, `npm run check`, the test suites, and `node bench/compare.mjs --baseline <upstream> --candidate .` to confirm all 12 SHA-256 hashes still match (build the upstream checkout the same way so model data matches).
+4. Run `npm ci --ignore-scripts`, `npm run build`, `npm run check`, the test suites, and `npm run bench:full` (or `node bench/validate.mjs --profile full --build-native --pty`) to confirm all 16 SHA-256 hashes still match, inspect any `UPSTREAM_CAUGHT_UP` retirement candidates, and refresh `bench/baselines/v<upstream-version>.json`.
 5. Tag as `v<upstream-version>-perf.<n>` (e.g. `v1.10.0-perf.1`) to trigger GitHub release binaries and Nix flake verification.
