@@ -788,7 +788,21 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
 	);
 }
 
-async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
+function claimBunNativeLoad(canonical: string): boolean {
+	if (bunLoadedFiles.has(canonical)) return false;
+	const hasRelative = fileHasRelativeImports(canonical);
+	const dir = path.dirname(canonical);
+	if (hasRelative && bunLoadedRelativeDirs.has(dir)) return false;
+	bunLoadedFiles.add(canonical);
+	if (hasRelative) bunLoadedRelativeDirs.add(dir);
+	return true;
+}
+
+async function loadExtensionModule(
+	extensionPath: string,
+	cacheToken?: ExtensionCacheToken,
+	preclaimedBunNative?: boolean,
+) {
 	if (isCurrentCacheToken(cacheToken)) {
 		const cachedFactory = extensionCache.get(extensionPath);
 		if (cachedFactory) {
@@ -803,22 +817,22 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 	// avoiding eager evaluation of unused host namespaces (e.g. typebox/compile, typebox/value).
 	// Reloads of an already-loaded file and sibling files sharing relative local modules fall back
 	// to jiti so moduleCache: false / extension-local isolation semantics remain identical.
-	if (getBunPluginApi() && !bunLoadedFiles.has(canonical)) {
-		const hasRelative = fileHasRelativeImports(canonical);
-		const dir = path.dirname(canonical);
-		if ((!hasRelative || !bunLoadedRelativeDirs.has(dir)) && (await ensureBunHostModulesPlugin())) {
-			bunLoadedFiles.add(canonical);
-			if (hasRelative) bunLoadedRelativeDirs.add(dir);
-			const mod = (await import(pathToFileURL(canonical).href)) as { default?: unknown };
-			const factory = (mod.default ?? mod) as ExtensionFactory;
-			if (typeof factory !== "function") {
-				return undefined;
-			}
-			if (isCurrentCacheToken(cacheToken)) {
-				extensionCache.set(extensionPath, factory);
-			}
-			return factory;
+	let useBunNative = preclaimedBunNative;
+	if (useBunNative === undefined && getBunPluginApi()) {
+		if (await ensureBunHostModulesPlugin()) {
+			useBunNative = claimBunNativeLoad(canonical);
 		}
+	}
+	if (useBunNative) {
+		const mod = (await import(pathToFileURL(canonical).href)) as { default?: unknown };
+		const factory = (mod.default ?? mod) as ExtensionFactory;
+		if (typeof factory !== "function") {
+			return undefined;
+		}
+		if (isCurrentCacheToken(cacheToken)) {
+			extensionCache.set(extensionPath, factory);
+		}
+		return factory;
 	}
 
 	const createJitiImpl = await getCreateJiti();
@@ -950,22 +964,83 @@ async function loadExtensionsInternal(
 	const resolvedEventBus = eventBus ?? createEventBus();
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
 
-	for (const extPath of paths) {
-		const { extension, error } = await loadExtension(
-			extPath,
-			resolvedCwd,
-			resolvedEventBus,
-			resolvedRuntime,
-			cacheToken,
+	if (paths.length <= 1) {
+		for (const extPath of paths) {
+			const { extension, error } = await loadExtension(
+				extPath,
+				resolvedCwd,
+				resolvedEventBus,
+				resolvedRuntime,
+				cacheToken,
+			);
+
+			if (error) {
+				errors.push({ path: extPath, error });
+				continue;
+			}
+
+			if (extension) {
+				extensions.push(extension);
+			}
+		}
+	} else {
+		// Import independent extension modules concurrently so disk I/O and TS transpilation overlap,
+		// while preserving exact sequential order for bunLoaded* claims and factory initialization.
+		const bunPluginReady = getBunPluginApi() ? await ensureBunHostModulesPlugin() : false;
+		const importPlans = paths.map((extPath) => {
+			const resolvedPath = resolvePath(extPath, resolvedCwd, { normalizeUnicodeSpaces: true });
+			let preclaimedBunNative = false;
+			if (bunPluginReady && !(isCurrentCacheToken(cacheToken) && extensionCache.has(resolvedPath))) {
+				try {
+					preclaimedBunNative = claimBunNativeLoad(canonicalizePath(resolvedPath));
+				} catch {
+					preclaimedBunNative = false;
+				}
+			}
+			return { extPath, resolvedPath, preclaimedBunNative };
+		});
+
+		const importedModules = await Promise.all(
+			importPlans.map(async (plan) => {
+				try {
+					const factory = await loadExtensionModule(plan.resolvedPath, cacheToken, plan.preclaimedBunNative);
+					time(`${plan.extPath} module import`, "extensions");
+					return { factory, error: null as string | null };
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					return { factory: undefined, error: `Failed to load extension: ${message}` };
+				}
+			}),
 		);
 
-		if (error) {
-			errors.push({ path: extPath, error });
-			continue;
-		}
-
-		if (extension) {
-			extensions.push(extension);
+		for (let i = 0; i < importPlans.length; i++) {
+			const plan = importPlans[i]!;
+			const imported = importedModules[i]!;
+			if (imported.error) {
+				errors.push({ path: plan.extPath, error: imported.error });
+				continue;
+			}
+			if (!imported.factory) {
+				errors.push({
+					path: plan.extPath,
+					error: `Extension does not export a valid factory function: ${plan.extPath}`,
+				});
+				continue;
+			}
+			try {
+				const extension = await initializeExtension(
+					imported.factory,
+					plan.extPath,
+					plan.resolvedPath,
+					resolvedCwd,
+					resolvedEventBus,
+					resolvedRuntime,
+				);
+				extensions.push(extension);
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				errors.push({ path: plan.extPath, error: `Failed to load extension: ${message}` });
+			}
 		}
 	}
 

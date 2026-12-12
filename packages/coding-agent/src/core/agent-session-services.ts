@@ -151,6 +151,8 @@ export async function createAgentSessionServices(
 					authPath: join(agentDir, "auth.json"),
 					modelsPath: join(agentDir, "models.json"),
 					signal: options.modelRuntimeSignal,
+					// Extension provider registrations run right below, followed by a single refresh().
+					refreshOnCreate: false,
 				});
 	let modelRuntime: ModelRuntime;
 	if (options.resourceLoaderReloadOptions?.resolveProjectTrust) {
@@ -201,7 +203,7 @@ export async function createAgentSessionServices(
 		}
 	}
 	extensionsResult.runtime.pendingVirtualModelRegistrations = [];
-	await modelRuntime.refresh({ allowNetwork: false });
+	await modelRuntime.refresh({ allowNetwork: false, signal: options.modelRuntimeSignal });
 	// A warning, like invalid settings: the runtime keeps working without the file's models, and an error would
 	// make the CLI exit.
 	const modelsJsonError = modelRuntime.getError();

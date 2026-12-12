@@ -453,6 +453,18 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 	return { thinkingLevel, model };
 }
 
+function hasColdLazyMessageContent(message: unknown): boolean {
+	if (typeof message !== "object" || message === null) return false;
+	if (message instanceof ColdAssistantMessageShell || message instanceof ColdToolResultMessageShell) {
+		return true;
+	}
+	if (COLD_REF in message) {
+		const desc = Object.getOwnPropertyDescriptor(message, "content");
+		if (desc?.get === getColdMsgContent) return true;
+	}
+	return false;
+}
+
 /**
  * Project one selected session entry into LLM/runtime messages.
  * Plain custom entries are display/state entries and do not participate in context.
@@ -460,6 +472,10 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
 	if (entry.type === "message") {
 		const message = entry.message;
+		// Cold lazy-content shells already wrap validated on-disk message content;
+		// reading `message.content == null` here would synchronously hydrate every
+		// cold entry in uncompacted sessions during buildSessionContext()/buildSessionProjection().
+		if (hasColdLazyMessageContent(message)) return [message];
 		// Session files are parsed without validation; old versions, forks, or
 		// hand-edited files can contain messages with null/missing content.
 		if (message.role === "system" && message.content == null) return [{ ...message, content: "" }];
@@ -1103,7 +1119,7 @@ class ColdToolResultMessageShell {
 	get content(): (TextContent | ImageContent)[] {
 		const fresh = this._store.readFresh(this._pos);
 		if (fresh && fresh.type === "message" && fresh.message.role === "toolResult") {
-			return fresh.message.content;
+			return fresh.message.content ?? [];
 		}
 		return [];
 	}
@@ -1195,7 +1211,7 @@ class ColdAssistantMessageShell {
 	get content(): AssistantMessage["content"] {
 		const fresh = this._store.readFresh(this._pos);
 		if (fresh && fresh.type === "message" && fresh.message.role === "assistant") {
-			return fresh.message.content;
+			return fresh.message.content ?? [];
 		}
 		return [];
 	}

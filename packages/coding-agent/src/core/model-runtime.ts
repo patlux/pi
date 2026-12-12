@@ -211,8 +211,8 @@ export class ModelRuntime implements Models {
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
-		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
 		this.models = createModels({ credentials, modelsStore });
+		this.configureRadiusProviders();
 		this.rebuildProviders();
 	}
 
@@ -251,8 +251,6 @@ export class ModelRuntime implements Models {
 			providers,
 			process.env.PI_OFFLINE === undefined,
 		);
-		runtime.configureRadiusProviders();
-		runtime.rebuildProviders();
 		const refreshFromNetwork = runtime.modelNetworkEnabled && options.allowModelNetwork === true;
 		const controller =
 			refreshFromNetwork && options.modelRefreshTimeoutMs !== undefined ? new AbortController() : undefined;
@@ -346,12 +344,11 @@ export class ModelRuntime implements Models {
 
 	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
 		const providers = this.models.getProviders();
-		const [available, checks, credentials] = await Promise.all([
-			this.models.getAvailable(undefined, { signal }),
+		const [checks, credentials] = await Promise.all([
 			Promise.all(
 				providers.map(
-					async (provider): Promise<[string, AuthCheck | undefined]> => [
-						provider.id,
+					async (provider): Promise<[Provider, AuthCheck | undefined]> => [
+						provider,
 						await this.models.checkAuth(provider.id, { signal }),
 					],
 				),
@@ -359,15 +356,33 @@ export class ModelRuntime implements Models {
 			this.credentials.list({ signal }),
 		]);
 		if (seq !== this.availabilityRefreshSeq) return;
-		const auth = new Map(checks);
-		const configuredProviders = new Set(
-			checks
-				.filter((entry): entry is [string, AuthCheck] => entry[1] !== undefined)
-				.map(([providerId]) => providerId),
+		const auth = new Map<string, AuthCheck | undefined>();
+		const configuredProviders = new Set<string>();
+		const availableGroups = await Promise.all(
+			checks.map(async ([provider, check]): Promise<readonly Model<Api>[]> => {
+				auth.set(provider.id, check);
+				if (check === undefined) return [];
+				configuredProviders.add(provider.id);
+				// Most providers have no credential-dependent filterModels(), so reuse getModels()
+				// directly instead of repeating checkAuth/readCredential for every provider via getAvailable().
+				if (!provider.filterModels) {
+					try {
+						return provider.getModels();
+					} catch {
+						return [];
+					}
+				}
+				return this.models.getAvailable(provider.id, { signal });
+			}),
 		);
+		if (seq !== this.availabilityRefreshSeq) return;
+		const available: Model<Api>[] = [];
+		for (const group of availableGroups) {
+			for (const model of group) available.push(model);
+		}
 		this.snapshot = {
 			all: [...this.models.getModels()],
-			available: [...available],
+			available,
 			configuredProviders,
 			storedProviders: new Set(credentials.map((entry) => entry.providerId)),
 			auth,
