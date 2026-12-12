@@ -13,6 +13,7 @@ import {
 	setThemeInstance,
 	type TerminalTheme,
 	type Theme,
+	theme,
 } from "./theme.ts";
 
 type ThemeResult = { success: boolean; error?: string };
@@ -109,11 +110,14 @@ export class InteractiveThemeController {
 	}
 
 	/**
-	 * Wait until the latest color query completed or timed out. Content that bakes theme colors into
-	 * strings, such as the startup header, should be built after this. Terminals answer the DA1 request
-	 * right after the color replies, so this only takes the full timeout when a terminal answers nothing.
+	 * Wait until the latest color query completed or timed out when the active theme depends on
+	 * terminal-reported colors or auto-sync appearance. Static concrete themes (such as the built-in
+	 * dark/light themes) resolve immediately while the terminal query still completes in the background.
 	 */
 	waitForTerminalColors(): Promise<void> {
+		if (!this.autoSyncEnabled && this.activeThemeName !== SYSTEM_THEME_NAME && !theme.usesTerminalColors()) {
+			return Promise.resolve();
+		}
 		return this.terminalColorQuery;
 	}
 

@@ -251,6 +251,18 @@ export class Theme {
 	}
 
 	/**
+	 * Whether any token, dim approximation, or the theme's appearance depends on colors reported by the terminal.
+	 */
+	usesTerminalColors(): boolean {
+		return (
+			this.defaultForegroundTokens.length > 0 ||
+			this.defaultBackgroundTokens.length > 0 ||
+			this.dimTokens.size > 0 ||
+			this.ownAppearance === undefined
+		);
+	}
+
+	/**
 	 * Concrete colors for all tokens. Tokens set to "" (terminal default) use the terminal's reported
 	 * default colors, or a guess based on `appearance` when the terminal did not report them. Faint
 	 * tokens are approximated by mixing their color toward the background.

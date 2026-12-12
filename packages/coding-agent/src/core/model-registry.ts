@@ -218,12 +218,24 @@ export class ModelRegistry {
 		this.runtime.registerNativeProvider(providerOrName);
 	}
 
+	/** @internal Register a provider without triggering an immediate availability refresh. */
+	registerProviderDeferred(provider: Provider): void;
+	registerProviderDeferred(providerName: string, config: ProviderConfigInput): void;
+	registerProviderDeferred(providerOrName: Provider | string, config?: ProviderConfigInput): void {
+		if (typeof providerOrName === "string") {
+			if (!config) throw new Error("Provider config is required when registering by name");
+			this.runtime.registerProvider(providerOrName, config, { refresh: false });
+			return;
+		}
+		this.runtime.registerNativeProvider(providerOrName, { refresh: false });
+	}
+
 	unregisterProvider(providerName: string): void {
 		this.runtime.unregisterProvider(providerName);
 	}
 
-	registerVirtualModel(definition: VirtualModelDefinition): void {
-		this.runtime.registerVirtualModel(definition);
+	registerVirtualModel(definition: VirtualModelDefinition, options?: { refresh?: boolean }): void {
+		this.runtime.registerVirtualModel(definition, options);
 	}
 
 	unregisterVirtualModel(providerName: string, id: string): void {

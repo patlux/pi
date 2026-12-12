@@ -423,11 +423,12 @@ export class ExtensionRunner {
 		actions: ExtensionActions,
 		contextActions: ExtensionContextActions,
 		providerActions?: {
-			registerProvider?: (name: string, config: ProviderConfig) => void;
-			registerNativeProvider?: (provider: Provider) => void;
+			registerProvider?: (name: string, config: ProviderConfig, options?: { refresh?: boolean }) => void;
+			registerNativeProvider?: (provider: Provider, options?: { refresh?: boolean }) => void;
 			unregisterProvider?: (name: string) => void;
-			registerVirtualModel?: (definition: VirtualModelDefinition) => void;
+			registerVirtualModel?: (definition: VirtualModelDefinition, options?: { refresh?: boolean }) => void;
 			unregisterVirtualModel?: (provider: string, id: string) => void;
+			flushProviderRegistrations?: () => void;
 		},
 	): void {
 		// Copy actions into the shared runtime (all extension APIs reference this)
@@ -473,13 +474,19 @@ export class ExtensionRunner {
 			this.reportUnhandledMcpServers();
 		});
 
-		// Flush provider registrations queued during extension loading
+		// Flush provider registrations queued during extension loading in a single batch so multiple
+		// queued providers do not trigger redundant concurrent availability refreshes.
+		const batchProviderActions = Boolean(providerActions?.flushProviderRegistrations);
+		let flushedBatchedProviderActions = false;
+		let flushedRegistryDeferred = false;
 		for (const { name, config, extensionPath } of this.runtime.pendingProviderRegistrations) {
 			try {
 				if (providerActions?.registerProvider) {
-					providerActions.registerProvider(name, config);
+					providerActions.registerProvider(name, config, batchProviderActions ? { refresh: false } : undefined);
+					if (batchProviderActions) flushedBatchedProviderActions = true;
 				} else {
-					this.modelRegistry.registerProvider(name, config);
+					this.modelRegistry.registerProviderDeferred(name, config);
+					flushedRegistryDeferred = true;
 				}
 			} catch (err) {
 				this.emitError({
@@ -494,9 +501,11 @@ export class ExtensionRunner {
 		for (const { provider, extensionPath } of this.runtime.pendingNativeProviderRegistrations) {
 			try {
 				if (providerActions?.registerNativeProvider) {
-					providerActions.registerNativeProvider(provider);
+					providerActions.registerNativeProvider(provider, batchProviderActions ? { refresh: false } : undefined);
+					if (batchProviderActions) flushedBatchedProviderActions = true;
 				} else {
-					this.modelRegistry.registerProvider(provider);
+					this.modelRegistry.registerProviderDeferred(provider);
+					flushedRegistryDeferred = true;
 				}
 			} catch (err) {
 				this.emitError({
@@ -508,13 +517,15 @@ export class ExtensionRunner {
 			}
 		}
 		this.runtime.pendingNativeProviderRegistrations = [];
-		const registerVirtualModel = (definition: VirtualModelDefinition) => {
-			if (providerActions?.registerVirtualModel) providerActions.registerVirtualModel(definition);
-			else this.modelRegistry.registerVirtualModel(definition);
-		};
 		for (const { definition, extensionPath } of this.runtime.pendingVirtualModelRegistrations) {
 			try {
-				registerVirtualModel(definition);
+				if (providerActions?.registerVirtualModel) {
+					providerActions.registerVirtualModel(definition, batchProviderActions ? { refresh: false } : undefined);
+					if (batchProviderActions) flushedBatchedProviderActions = true;
+				} else {
+					this.modelRegistry.registerVirtualModel(definition, { refresh: false });
+					flushedRegistryDeferred = true;
+				}
 			} catch (err) {
 				this.emitError({
 					extensionPath,
@@ -525,6 +536,12 @@ export class ExtensionRunner {
 			}
 		}
 		this.runtime.pendingVirtualModelRegistrations = [];
+		if (flushedBatchedProviderActions) {
+			providerActions?.flushProviderRegistrations?.();
+		}
+		if (flushedRegistryDeferred) {
+			this.modelRegistry.refresh({ allowNetwork: false }).catch(() => {});
+		}
 
 		// From this point on, provider registration/unregistration takes effect immediately
 		// without requiring a /reload.
@@ -549,7 +566,10 @@ export class ExtensionRunner {
 			}
 			this.modelRegistry.unregisterProvider(name);
 		};
-		this.runtime.registerVirtualModel = registerVirtualModel;
+		this.runtime.registerVirtualModel = (definition) => {
+			if (providerActions?.registerVirtualModel) providerActions.registerVirtualModel(definition);
+			else this.modelRegistry.registerVirtualModel(definition);
+		};
 		this.runtime.unregisterVirtualModel = (provider, id) => {
 			if (providerActions?.unregisterVirtualModel) providerActions.unregisterVirtualModel(provider, id);
 			else this.modelRegistry.unregisterVirtualModel(provider, id);

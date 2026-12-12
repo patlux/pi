@@ -1267,7 +1267,7 @@ export class InteractiveMode {
 		// Enable the remaining input handlers only after managed-tool setup completes.
 		this.setupKeyHandlers();
 		this.setupEditorSubmitHandler();
-		this.ui.requestRender();
+		this.ui.renderNow();
 
 		// Initialize extensions first so resources are shown before messages
 		await this.rebindCurrentSession();

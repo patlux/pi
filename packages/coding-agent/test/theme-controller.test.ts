@@ -202,4 +202,56 @@ describe("InteractiveThemeController", () => {
 		controller.applyFromSettings();
 		expect(theme.name).toBe("dark");
 	});
+
+	it("does not block waitForTerminalColors for static concrete themes", async () => {
+		const { ui, queryTerminalColors } = createUi();
+		let answer: (colors: TerminalColors) => void = () => {};
+		queryTerminalColors.mockReturnValue(
+			new Promise((resolve) => {
+				answer = resolve;
+			}),
+		);
+		const controller = createController(ui, () => SettingsManager.inMemory({ theme: "dark" }));
+		controller.applyFromSettings();
+
+		expect(theme.name).toBe("dark");
+		expect(theme.usesTerminalColors()).toBe(false);
+		expect(queryTerminalColors).toHaveBeenCalledOnce();
+
+		// Resolves immediately even though the terminal color query has not answered yet.
+		let settled = false;
+		await controller.waitForTerminalColors().then(() => {
+			settled = true;
+		});
+		expect(settled).toBe(true);
+
+		// Late terminal reply still updates terminal state cleanly in the background.
+		answer(DARK);
+		await flush();
+		expect(controller.getTerminalTheme()).toBe("dark");
+	});
+
+	it("waits for terminal colors when using an auto-sync light/dark pair", async () => {
+		const { ui, queryTerminalColors } = createUi();
+		let answer: (colors: TerminalColors) => void = () => {};
+		queryTerminalColors.mockReturnValue(
+			new Promise((resolve) => {
+				answer = resolve;
+			}),
+		);
+		const controller = createController(ui, () => SettingsManager.inMemory({ theme: "light/dark" }));
+		controller.applyFromSettings();
+
+		let settled = false;
+		const waitPromise = controller.waitForTerminalColors().then(() => {
+			settled = true;
+		});
+		await flush();
+		expect(settled).toBe(false);
+
+		answer(LIGHT);
+		await waitPromise;
+		expect(settled).toBe(true);
+		expect(theme.name).toBe("light");
+	});
 });

@@ -5,6 +5,7 @@
 
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Provider } from "@earendil-works/pi-ai";
@@ -788,6 +789,116 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
 	);
 }
 
+const NIX_STORE_PREFIX = "/nix/store/";
+
+function getNixExtCacheRoot(): string {
+	const xdgCache = process.env.XDG_CACHE_HOME?.trim();
+	if (xdgCache) return path.join(xdgCache, "pi-nix-ext");
+	return path.join(os.homedir(), ".cache", "pi-nix-ext");
+}
+
+function ensureDirsWritable(rootDir: string): void {
+	const stack = [rootDir];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (!current) continue;
+		try {
+			fs.chmodSync(current, 0o755);
+		} catch {
+			// Best-effort
+		}
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(current, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (entry.isDirectory()) {
+				stack.push(path.join(current, entry.name));
+			}
+		}
+	}
+}
+
+/**
+ * Mirror immutable `/nix/store/` extension targets into a local cache directory so Bun's native
+ * loader avoids repeated cross-volume/store-root filesystem overhead on startup.
+ * Preserves store-entry directory trees for multi-file packages and falls back to `canonical`
+ * on any I/O error or when `PI_DISABLE_NIX_EXT_CACHE=1`.
+ */
+export function resolveBunNixExtensionImportTarget(
+	canonical: string,
+	options?: { cacheDir?: string; storePrefix?: string; disabled?: boolean },
+): string {
+	const storePrefix = options?.storePrefix ?? NIX_STORE_PREFIX;
+	const disabled = options?.disabled ?? process.env.PI_DISABLE_NIX_EXT_CACHE === "1";
+	if (disabled || !canonical.startsWith(storePrefix)) {
+		return canonical;
+	}
+	const rest = canonical.slice(storePrefix.length);
+	if (!rest) return canonical;
+
+	const cacheRoot = options?.cacheDir ?? getNixExtCacheRoot();
+	const slashIndex = rest.indexOf("/");
+	const uniqueSuffix = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+
+	if (slashIndex === -1) {
+		const targetPath = path.join(cacheRoot, `f-${rest}`);
+		if (fs.existsSync(targetPath)) return targetPath;
+		const tmpPath = path.join(cacheRoot, `.tmp-f-${rest}-${uniqueSuffix}`);
+		try {
+			fs.mkdirSync(cacheRoot, { recursive: true });
+			fs.copyFileSync(canonical, tmpPath);
+			fs.chmodSync(tmpPath, 0o644);
+			fs.renameSync(tmpPath, targetPath);
+			return targetPath;
+		} catch {
+			try {
+				fs.rmSync(tmpPath, { force: true });
+			} catch {
+				// Best-effort cleanup
+			}
+			return fs.existsSync(targetPath) ? targetPath : canonical;
+		}
+	}
+
+	const storeEntry = rest.slice(0, slashIndex);
+	const relativeSubpath = rest.slice(slashIndex + 1);
+	if (!storeEntry || !relativeSubpath) return canonical;
+
+	const storeDir = path.join(storePrefix, storeEntry);
+	const targetDir = path.join(cacheRoot, `d-${storeEntry}`);
+	const targetPath = path.join(targetDir, relativeSubpath);
+	if (fs.existsSync(targetPath)) return targetPath;
+
+	const tmpDir = path.join(cacheRoot, `.tmp-d-${storeEntry}-${uniqueSuffix}`);
+	try {
+		fs.mkdirSync(cacheRoot, { recursive: true });
+		fs.cpSync(storeDir, tmpDir, { recursive: true });
+		ensureDirsWritable(tmpDir);
+		try {
+			fs.renameSync(tmpDir, targetDir);
+		} catch {
+			// Another concurrent process may have published targetDir first.
+			try {
+				fs.rmSync(tmpDir, { recursive: true, force: true });
+			} catch {
+				// Best-effort cleanup
+			}
+		}
+		return fs.existsSync(targetPath) ? targetPath : canonical;
+	} catch {
+		try {
+			ensureDirsWritable(tmpDir);
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup
+		}
+		return fs.existsSync(targetPath) ? targetPath : canonical;
+	}
+}
+
 function claimBunNativeLoad(canonical: string): boolean {
 	if (bunLoadedFiles.has(canonical)) return false;
 	const hasRelative = fileHasRelativeImports(canonical);
@@ -824,7 +935,8 @@ async function loadExtensionModule(
 		}
 	}
 	if (useBunNative) {
-		const mod = (await import(pathToFileURL(canonical).href)) as { default?: unknown };
+		const importTarget = resolveBunNixExtensionImportTarget(canonical);
+		const mod = (await import(pathToFileURL(importTarget).href)) as { default?: unknown };
 		const factory = (mod.default ?? mod) as ExtensionFactory;
 		if (typeof factory !== "function") {
 			return undefined;

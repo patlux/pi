@@ -1253,6 +1253,47 @@ describe("ExtensionRunner", () => {
 			runtime.unregisterProvider("instant-provider");
 			expect(modelRegistry.find("instant-provider", "instant-model")).toBeUndefined();
 		});
+
+		it("bindCore batches multiple queued provider registrations into a single refresh", () => {
+			const runtime = createExtensionRuntime();
+			runtime.registerProvider("batch-provider-1", providerModelConfig);
+			runtime.registerProvider("batch-provider-2", providerModelConfig);
+			runtime.registerProvider("batch-provider-3", providerModelConfig);
+
+			const refreshSpy = vi.spyOn(modelRegistry, "refresh");
+			const runner = new ExtensionRunner([], runtime, tempDir, sessionManager, modelRegistry);
+			runner.bindCore(extensionActions, extensionContextActions);
+
+			expect(runtime.pendingProviderRegistrations).toHaveLength(0);
+			expect(modelRegistry.find("batch-provider-1", "instant-model")).toBeDefined();
+			expect(modelRegistry.find("batch-provider-2", "instant-model")).toBeDefined();
+			expect(modelRegistry.find("batch-provider-3", "instant-model")).toBeDefined();
+			expect(refreshSpy).toHaveBeenCalledTimes(1);
+			expect(refreshSpy).toHaveBeenCalledWith({ allowNetwork: false });
+		});
+
+		it("bindCore batches providerActions flush via flushProviderRegistrations", () => {
+			const runtime = createExtensionRuntime();
+			runtime.registerProvider("action-provider-1", providerModelConfig);
+			runtime.registerProvider("action-provider-2", providerModelConfig);
+
+			const registerProvider = vi.fn();
+			const flushProviderRegistrations = vi.fn();
+			const runner = new ExtensionRunner([], runtime, tempDir, sessionManager, modelRegistry);
+			runner.bindCore(extensionActions, extensionContextActions, {
+				registerProvider,
+				flushProviderRegistrations,
+			});
+
+			expect(registerProvider).toHaveBeenCalledTimes(2);
+			expect(registerProvider).toHaveBeenNthCalledWith(1, "action-provider-1", providerModelConfig, {
+				refresh: false,
+			});
+			expect(registerProvider).toHaveBeenNthCalledWith(2, "action-provider-2", providerModelConfig, {
+				refresh: false,
+			});
+			expect(flushProviderRegistrations).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	describe("command context", () => {

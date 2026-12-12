@@ -3765,25 +3765,29 @@ export class AgentSession {
 				getCallableTools: () => this._getCallableTools(),
 			},
 			{
-				registerProvider: (name, config) => {
-					this._modelRuntime.registerProvider(name, config);
-					this._refreshCurrentModelFromRegistry();
+				registerProvider: (name, config, options) => {
+					this._modelRuntime.registerProvider(name, config, options);
+					if (options?.refresh !== false) this._refreshCurrentModelFromRegistry();
 				},
-				registerNativeProvider: (provider) => {
-					this._modelRuntime.registerNativeProvider(provider);
-					this._refreshCurrentModelFromRegistry();
+				registerNativeProvider: (provider, options) => {
+					this._modelRuntime.registerNativeProvider(provider, options);
+					if (options?.refresh !== false) this._refreshCurrentModelFromRegistry();
 				},
 				unregisterProvider: (name) => {
 					this._modelRuntime.unregisterProvider(name);
 					this._refreshCurrentModelFromRegistry();
 				},
-				registerVirtualModel: (definition) => {
-					this._modelRuntime.registerVirtualModel(definition);
-					this._refreshCurrentModelFromRegistry();
+				registerVirtualModel: (definition, options) => {
+					this._modelRuntime.registerVirtualModel(definition, options);
+					if (options?.refresh !== false) this._refreshCurrentModelFromRegistry();
 				},
 				unregisterVirtualModel: (provider, id) => {
 					this._modelRuntime.unregisterVirtualModel(provider, id);
 					this._refreshCurrentModelFromRegistry();
+				},
+				flushProviderRegistrations: () => {
+					this._refreshCurrentModelFromRegistry();
+					this._modelRuntime.refresh({ allowNetwork: false }).catch(() => {});
 				},
 			},
 		);
