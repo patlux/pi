@@ -194,6 +194,8 @@ export class ModelRuntime implements Models {
 	};
 	private availabilityRefreshSeq = 0;
 	private availabilityErrorSeq = 0;
+	private latestAvailabilityRefreshSeq = 0;
+	private latestAvailabilityRefresh: Promise<void> | undefined;
 	private readonly providerAvailabilitySeq = new Map<string, number>();
 	private availabilityError: string | undefined;
 	private readonly credentialOperations = new Map<string, Promise<unknown>>();
@@ -342,6 +344,14 @@ export class ModelRuntime implements Models {
 		};
 	}
 
+	private async waitForSupersedingAvailabilityRefresh(seq: number, signal: AbortSignal): Promise<void> {
+		while (this.latestAvailabilityRefresh && this.latestAvailabilityRefreshSeq > seq) {
+			const latest = this.latestAvailabilityRefresh;
+			await raceWithAbortSignal(latest, signal);
+			if (this.latestAvailabilityRefresh === latest) break;
+		}
+	}
+
 	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
 		const providers = this.models.getProviders();
 		const [checks, credentials] = await Promise.all([
@@ -355,7 +365,10 @@ export class ModelRuntime implements Models {
 			),
 			this.credentials.list({ signal }),
 		]);
-		if (seq !== this.availabilityRefreshSeq) return;
+		if (seq !== this.availabilityRefreshSeq) {
+			await this.waitForSupersedingAvailabilityRefresh(seq, signal);
+			return;
+		}
 		const auth = new Map<string, AuthCheck | undefined>();
 		const configuredProviders = new Set<string>();
 		const availableGroups = await Promise.all(
@@ -375,7 +388,10 @@ export class ModelRuntime implements Models {
 				return this.models.getAvailable(provider.id, { signal });
 			}),
 		);
-		if (seq !== this.availabilityRefreshSeq) return;
+		if (seq !== this.availabilityRefreshSeq) {
+			await this.waitForSupersedingAvailabilityRefresh(seq, signal);
+			return;
+		}
 		const available: Model<Api>[] = [];
 		for (const group of availableGroups) {
 			for (const model of group) available.push(model);
@@ -397,12 +413,19 @@ export class ModelRuntime implements Models {
 		}
 		const errorSeq = ++this.availabilityErrorSeq;
 		const effectiveSignal = operationSignal(signal);
-		return this.runAvailabilityRefresh(seq, errorSeq, effectiveSignal).catch((error) => {
+		const refreshPromise = this.runAvailabilityRefresh(seq, errorSeq, effectiveSignal).catch((error) => {
 			if (errorSeq === this.availabilityErrorSeq && !effectiveSignal.aborted) {
 				this.availabilityError = error instanceof Error ? error.message : String(error);
 			}
 			throw error;
 		});
+		const settled = refreshPromise.catch(() => {});
+		this.latestAvailabilityRefreshSeq = seq;
+		this.latestAvailabilityRefresh = settled;
+		settled.then(() => {
+			if (this.latestAvailabilityRefresh === settled) this.latestAvailabilityRefresh = undefined;
+		});
+		return refreshPromise;
 	}
 
 	private async refreshProviderAvailability(providerId: string, signal: AbortSignal): Promise<void> {
@@ -949,7 +972,7 @@ export class ModelRuntime implements Models {
 		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
 	}
 
-	registerNativeProvider(provider: Provider): void {
+	registerNativeProvider(provider: Provider, options?: { refresh?: boolean }): void {
 		if (!provider.id.trim()) throw new Error("Provider id must not be empty.");
 		this.extensionProviders.delete(provider.id);
 		this.nativeExtensionProviders.set(provider.id, provider);
@@ -960,7 +983,9 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
 			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		if (options?.refresh !== false) {
+			void this.refresh({ allowNetwork: false });
+		}
 	}
 
 	/**
@@ -986,7 +1011,7 @@ export class ModelRuntime implements Models {
 		};
 	}
 
-	registerProvider(providerId: string, config: ProviderConfigInput): void {
+	registerProvider(providerId: string, config: ProviderConfigInput, options?: { refresh?: boolean }): void {
 		// Validate the incoming registration on its own, like the legacy registry:
 		// a broken re-registration must throw without touching the stored config.
 		validateExtensionProvider(providerId, this.builtins.get(providerId), this.config.getProvider(providerId), config);
@@ -1006,7 +1031,9 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
 			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		if (options?.refresh !== false) {
+			void this.refresh({ allowNetwork: false });
+		}
 	}
 
 	unregisterProvider(providerId: string): void {
@@ -1022,7 +1049,7 @@ export class ModelRuntime implements Models {
 	 * several virtual models. Re-registering the same provider and id replaces the virtual model.
 	 * Throws when the id belongs to a physical model of that provider.
 	 */
-	registerVirtualModel(definition: VirtualModelDefinition): void {
+	registerVirtualModel(definition: VirtualModelDefinition, options?: { refresh?: boolean }): void {
 		const { provider: providerId, id } = definition;
 		if (!providerId.trim() || !id.trim()) throw new Error("Virtual model provider and id must not be empty.");
 		const existing = this.models.getModel(providerId, id);
@@ -1040,7 +1067,9 @@ export class ModelRuntime implements Models {
 			this.snapshot = { ...this.snapshot, auth, configuredProviders };
 		}
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		if (options?.refresh !== false) {
+			void this.refresh({ allowNetwork: false });
+		}
 	}
 
 	unregisterVirtualModel(providerId: string, id: string): void {

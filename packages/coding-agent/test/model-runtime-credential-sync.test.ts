@@ -372,4 +372,47 @@ describe("ModelRuntime credential synchronization", () => {
 		await expect(login).rejects.toBeInstanceOf(CredentialSynchronizationError);
 		expect(await credentials.read("broken-sync")).toEqual({ type: "api_key", key: "broken-sync-key" });
 	});
+
+	it("waits for a superseding availability refresh instead of resolving with an empty snapshot", async () => {
+		const credentials = AuthStorage.inMemory();
+		await credentials.modify("raced", async () => ({ type: "api_key", key: "raced-key" }));
+		let releaseSecond: (() => void) | undefined;
+		let callCount = 0;
+		const originalList = credentials.list.bind(credentials);
+		credentials.list = async () => {
+			const entries = await originalList();
+			callCount++;
+			if (callCount === 2) {
+				await new Promise<void>((resolve) => {
+					releaseSecond = resolve;
+				});
+			}
+			return entries;
+		};
+
+		const runtime = await ModelRuntime.create({
+			credentials,
+			modelsPath: null,
+			refreshOnCreate: false,
+		});
+		runtime.registerNativeProvider(provider("raced"), { refresh: false });
+
+		const firstRefresh = runtime.refresh({ allowNetwork: false });
+		// Start an overlapping slower refresh that supersedes the first pass.
+		const secondRefresh = runtime.refresh({ allowNetwork: false });
+		let firstSettled = false;
+		firstRefresh.then(() => {
+			firstSettled = true;
+		});
+
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(firstSettled).toBe(false);
+		expect(releaseSecond).toBeDefined();
+		releaseSecond?.();
+
+		await firstRefresh;
+		expect(runtime.hasConfiguredAuth("raced")).toBe(true);
+		expect(runtime.getAvailableSnapshot().map((entry) => entry.provider)).toContain("raced");
+		await secondRefresh;
+	});
 });
