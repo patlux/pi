@@ -36,6 +36,13 @@ function previousRawLinesOf(tui: TuiMainScreen): readonly string[] {
 	return lines;
 }
 
+/** The terminal lines of the frame a TuiMainScreen rendered last (a private field). */
+function previousLinesOf(tui: TuiMainScreen): readonly string[] {
+	const lines: unknown = Reflect.get(tui, "previousLines");
+	assert.ok(Array.isArray(lines));
+	return lines;
+}
+
 /** How many leading rows the next frame of a TuiMainScreen takes from the last one without comparing them. */
 function sharedRowsOfNextFrame(tui: TuiMainScreen, width: number, height: number): number {
 	const prepareFrame: unknown = Reflect.get(tui, "prepareFrame");
@@ -189,6 +196,7 @@ describe("TUI chat performance", () => {
 		tui.start();
 		await term.waitForRender();
 		const firstRaw = previousRawLinesOf(tui);
+		const firstLines = previousLinesOf(tui);
 		assert.ok(isImmutableChildLines(firstRaw));
 
 		live.setText("streaming v2\nsecond line");
@@ -196,22 +204,39 @@ describe("TUI chat performance", () => {
 		await term.waitForRender();
 
 		const secondRaw = previousRawLinesOf(tui);
+		const secondLines = previousLinesOf(tui);
 		const meta = getChildLinesPrefixMeta(secondRaw);
 		assert.strictEqual(meta?.previousLinesRef, firstRaw);
 		assert.strictEqual(meta?.unchangedPrefixLines, 30);
+		assert.notStrictEqual(secondLines, firstLines);
 		assert.strictEqual(tui.fullRedraws, 1);
 		assert.ok(term.getViewport().join("\n").includes("second line"));
 
+		// From the third frame on, a streaming frame is filled into the array of the frame before last: it
+		// holds the shared rows already, so no array of the transcript's length is made or copied.
+		live.setText("streaming v3\nsecond line\nthird line");
+		tui.requestRender();
+		await term.waitForRender();
+		assert.strictEqual(previousLinesOf(tui), firstLines);
+		assert.deepStrictEqual(previousLinesOf(tui).slice(0, 30), secondLines.slice(0, 30));
+		live.setText("streaming v4\nsecond line");
+		tui.requestRender();
+		await term.waitForRender();
+		assert.strictEqual(previousLinesOf(tui), secondLines);
+		assert.strictEqual(previousLinesOf(tui).length, 32);
+		assert.strictEqual(tui.fullRedraws, 1);
+		assert.ok(term.getViewport().join("\n").includes("streaming v4"));
+
 		// 32 lines on a 10-row screen leave 22 rows above it. The next frame shares its first 30 lines with this
 		// one, so it takes those 22 rows from it and starts its diff below them.
-		live.setText("streaming v3\nsecond line");
+		live.setText("streaming v5\nsecond line");
 		assert.strictEqual(sharedRowsOfNextFrame(tui, 80, 10), 22);
 		// Without a change the components return last frame's array: every row above the screen is shared.
 		tui.requestRender();
 		await term.waitForRender();
 		assert.strictEqual(sharedRowsOfNextFrame(tui, 80, 10), 22);
 		assert.strictEqual(tui.fullRedraws, 1);
-		assert.ok(term.getViewport().join("\n").includes("streaming v3"));
+		assert.ok(term.getViewport().join("\n").includes("streaming v5"));
 		tui.stop();
 	});
 

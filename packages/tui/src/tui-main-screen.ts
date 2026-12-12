@@ -148,6 +148,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private previousRawLines: readonly string[] = [];
 	private previousPureRows = 0;
 	private previousKittyRows: ReadonlySet<number> = new Set();
+	// The lines array of the frame before `previousLines`, free for the next frame (see takeSharedRows()). Its rows
+	// below `spareSharedRows` hold the same strings as `previousLines`.
+	private spareLines: string[] | undefined;
+	private spareSharedRows = 0;
 	private previousKittyImageIds = new Set<number>();
 	private previousWidth = 0;
 	private previousHeight = 0;
@@ -173,6 +177,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.previousRawLines = [];
 		this.previousPureRows = 0;
 		this.previousKittyRows = new Set();
+		this.spareLines = undefined;
 		this.previousKittyImageIds = new Set();
 		this.previousWidth = state.previousWidth;
 		this.previousHeight = state.previousHeight;
@@ -187,6 +192,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.previousRawLines = [];
 		this.previousPureRows = 0;
 		this.previousKittyRows = new Set();
+		this.spareLines = undefined;
 		this.previousWidth = -1;
 		this.previousHeight = -1;
 		this.cursorRow = 0;
@@ -216,8 +222,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 * work only for changed lines and the bottom screen, and the diff compares the reused rows by identity.
 	 *
 	 * renderChildLines() records how many leading lines a frame shares with the frame before it. Those
-	 * rows are taken from last frame in one copy and left out of the diff, so a frame of a long
-	 * transcript compares only the rows from the first changed component on.
+	 * rows are neither compared nor copied one by one (see takeSharedRows()) and are left out of the
+	 * diff, so a frame of a long transcript works on the rows from the first changed component on.
 	 *
 	 * The SEGMENT_RESET ending each text line is written with it, not stored: most lines then need
 	 * no change and are kept as the components' own strings instead of a second copy.
@@ -230,7 +236,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		let lines: string[];
 		const kittyRows = new Set<number>();
 		if (sharedRows > 0) {
-			lines = this.previousLines.slice(0, sharedRows);
+			lines = this.takeSharedRows(sharedRows);
 			lines.length = rawLines.length;
 			for (const row of this.previousKittyRows) {
 				if (row < sharedRows) kittyRows.add(row);
@@ -285,6 +291,19 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		return meta?.previousLinesRef === this.previousRawLines ? meta.unchangedPrefixLines : 0;
 	}
 
+	/**
+	 * An array whose first `sharedRows` rows are last frame's lines, for the next frame to fill. The array of
+	 * the frame before last is free by now and holds most of those rows already: a streaming frame copies only
+	 * the rows that moved above the screen since then, not the transcript.
+	 */
+	private takeSharedRows(sharedRows: number): string[] {
+		const lines = this.spareLines;
+		if (!lines) return this.previousLines.slice(0, sharedRows);
+		this.spareLines = undefined;
+		for (let i = Math.min(this.spareSharedRows, sharedRows); i < sharedRows; i++) lines[i] = this.previousLines[i]!;
+		return lines;
+	}
+
 	/** Prepare one line and note its row in `kittyRows` if it may hold a Kitty image. */
 	private prepareLine(line: string, row: number, kittyRows: Set<number>): string {
 		if (!isImageLine(line)) return this.prepareTextLine(line);
@@ -300,6 +319,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	/** Keep a frame's lines as the terminal's content, for the next frame's diff and reuse. */
 	private commitFrame(frame: PreparedFrame): void {
+		// Last frame's array is free now. It serves the next frame if this one shares rows with it.
+		this.spareLines = frame.sharedRows > 0 ? this.previousLines : undefined;
+		this.spareSharedRows = frame.sharedRows;
 		this.previousLines = frame.lines;
 		this.previousRawLines = frame.rawLines;
 		this.previousPureRows = frame.pureRows;
