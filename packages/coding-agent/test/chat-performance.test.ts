@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
-import { detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats.ts";
+import { collectCacheMisses, detectCacheMiss, detectCacheMissReverse } from "../src/core/cache-stats.ts";
 import { prepareCompaction as corePrepareCompaction } from "../src/core/compaction/compaction.ts";
 import { computeFileLists, createFileOps, extractFileOpsFromMessage } from "../src/core/compaction/utils.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
@@ -590,6 +590,95 @@ describe("chat performance optimizations", () => {
 		const actual = detectCacheMissReverse((cb) => sm.forEachEntryReverse(cb), nextMsg, models);
 		expect(actual).toEqual(expected);
 		expect(actual).toBeDefined();
+	});
+
+	// Upstream #13009: the model that served a request is `responseModel ?? model`. The reverse walks must name it
+	// as the forward scan does, or a configured ID spelled unlike the served one reads as a model switch.
+	it("detectCacheMissReverse and detectCacheMiss compare the served model as the forward scan does", () => {
+		const models = { getModel: () => ({ cost: { cacheRead: 0.3 } }) };
+		const assistant = (
+			timestamp: number,
+			cacheWrite: number,
+			model: string,
+			responseModel?: string,
+		): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model,
+			responseModel,
+			usage: {
+				input: 0,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite,
+				totalTokens: 10 + cacheWrite,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: cacheWrite * 3.75e-6, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp,
+		});
+		const start = Date.now();
+		const cases: {
+			name: string;
+			first: AssistantMessage;
+			/** Model ID of a cache warm between the two requests, as the provider reported it. */
+			warmModel?: string;
+			next: AssistantMessage;
+			modelChanged: boolean;
+		}[] = [
+			{
+				name: "cache warm recorded with the served ID",
+				first: assistant(start, 100_000, "claude-opus-5.5", "claude-opus-5-5"),
+				warmModel: "claude-opus-5-5",
+				next: assistant(start + 600_000, 110_000, "claude-opus-5.5", "claude-opus-5-5"),
+				modelChanged: false,
+			},
+			{
+				name: "another configured ID, same served model",
+				first: assistant(start, 100_000, "opus-latest", "claude-opus-5-5"),
+				next: assistant(start + 600_000, 110_000, "claude-opus-5.5", "claude-opus-5-5"),
+				modelChanged: false,
+			},
+			{
+				name: "same configured ID, another served model",
+				first: assistant(start, 100_000, "opus-latest", "claude-opus-5-5"),
+				next: assistant(start + 600_000, 110_000, "opus-latest", "claude-opus-5-6"),
+				modelChanged: true,
+			},
+			{
+				name: "served ID only on the earlier request",
+				first: assistant(start, 100_000, "claude-opus-5.5", "claude-opus-5-5"),
+				next: assistant(start + 600_000, 110_000, "claude-opus-5.5"),
+				modelChanged: true,
+			},
+		];
+
+		for (const { name, first, warmModel, next, modelChanged } of cases) {
+			const sm = SessionManager.inMemory("/tmp/cache-miss-served-model-test");
+			sm.appendMessage(first);
+			if (warmModel) {
+				sm.appendUsage("cache_warm", "anthropic", warmModel, { ...first.usage, cacheRead: 100_000, cacheWrite: 0 });
+			}
+			const reverse = detectCacheMissReverse((cb) => sm.forEachEntryReverse(cb), next, models);
+			const reverseArray = detectCacheMiss(sm.getEntries(), next, models);
+
+			// The forward scan over the session with the request appended is upstream's reference.
+			sm.appendMessage(next);
+			const entries = sm.getEntries();
+			const last = entries[entries.length - 1];
+			const forward =
+				last?.type === "message" && last.message.role === "assistant"
+					? collectCacheMisses(entries, models).get(last.message)
+					: undefined;
+
+			expect(forward, name).toBeDefined();
+			expect(forward?.missedTokens, name).toBe(100_000);
+			expect(forward?.modelChanged, name).toBe(modelChanged);
+			expect(reverse, name).toEqual(forward);
+			expect(reverseArray, name).toEqual(forward);
+		}
 	});
 
 	it("Mermaid transformer fast-exits without lexing when no mermaid fence is present", () => {
