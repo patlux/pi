@@ -1,4 +1,7 @@
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { isBunBinary, isBundledNode } from "../config.ts";
 import { decodeHtmlEntityAt } from "./html.ts";
 import { EAGER_LANGUAGE_LOADERS, type HLJSApi, type LanguageFn, loadHljsCore } from "./syntax-highlight-loaders.cjs";
@@ -439,36 +442,71 @@ function resolveCanonicalLanguage(name: string): string | undefined {
 	return DEFERRED_LANGUAGE_ALIASES[key];
 }
 
-let dynamicLanguagesAvailable: boolean | undefined;
+let dynamicLanguagesDir: string | null | undefined;
 
-function canResolveIndividualLanguages(): boolean {
-	if (dynamicLanguagesAvailable !== undefined) return dynamicLanguagesAvailable;
-	if (!isBundledRuntime) {
-		dynamicLanguagesAvailable = true;
-		return true;
-	}
+function findHighlightLanguagesDir(): string | null {
+	if (dynamicLanguagesDir !== undefined) return dynamicLanguagesDir;
 	if (isBunBinary) {
-		dynamicLanguagesAvailable = false;
-		return false;
+		dynamicLanguagesDir = null;
+		return null;
+	}
+	// Probe ancestor node_modules and NODE_PATH directly with stat() instead of calling
+	// require.resolve(), which on Bun can scan huge read-only store directories (~55 ms).
+	const candidateRoots: string[] = [];
+	try {
+		let dir = path.dirname(fileURLToPath(import.meta.url));
+		while (true) {
+			candidateRoots.push(path.join(dir, "node_modules"));
+			const parent = path.dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+	} catch {
+		// Fall through to NODE_PATH / loader.resolve fallback.
+	}
+	const nodePath = process.env.NODE_PATH;
+	if (nodePath) {
+		for (const entry of nodePath.split(path.delimiter)) {
+			if (entry) candidateRoots.push(entry);
+		}
+	}
+	for (const root of candidateRoots) {
+		const languagesDir = path.join(root, "highlight.js", "lib", "languages");
+		if (fs.existsSync(path.join(languagesDir, "yaml.js"))) {
+			dynamicLanguagesDir = languagesDir;
+			return languagesDir;
+		}
+	}
+	if (!isBundledRuntime) {
+		dynamicLanguagesDir = "";
+		return "";
 	}
 	try {
 		const loader = createRequire(import.meta.url);
 		// Keep specifier dynamic so esbuild does not bundle individual grammars into dist/bundle.
 		const probe = ["highlight.js", "lib", "languages", "yaml.js"].join("/");
-		loader.resolve(probe);
-		dynamicLanguagesAvailable = true;
+		dynamicLanguagesDir = path.dirname(loader.resolve(probe));
+		return dynamicLanguagesDir;
 	} catch {
-		dynamicLanguagesAvailable = false;
+		dynamicLanguagesDir = null;
+		return null;
 	}
-	return dynamicLanguagesAvailable;
+}
+
+function canResolveIndividualLanguages(): boolean {
+	return findHighlightLanguagesDir() !== null;
 }
 
 function loadDynamicLanguageFile(canonical: string): LanguageFn | undefined {
 	// Keep dynamic specifier outside static esbuild analysis.
 	const loader = createRequire(import.meta.url);
 	try {
-		const spec = ["highlight.js", "lib", "languages", `${canonical}.js`].join("/");
-		return loader(spec) as LanguageFn;
+		const dir = findHighlightLanguagesDir();
+		const target =
+			dir && dir.length > 0
+				? path.join(dir, `${canonical}.js`)
+				: ["highlight.js", "lib", "languages", `${canonical}.js`].join("/");
+		return loader(target) as LanguageFn;
 	} catch {
 		return undefined;
 	}
