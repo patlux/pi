@@ -899,9 +899,16 @@ export function resolveBunNixExtensionImportTarget(
 	}
 }
 
-function claimBunNativeLoad(canonical: string): boolean {
+function isTopLevelNixStoreFile(canonical: string): boolean {
+	if (!canonical.startsWith(NIX_STORE_PREFIX)) return false;
+	const rest = canonical.slice(NIX_STORE_PREFIX.length);
+	return rest.length > 0 && !rest.includes("/");
+}
+
+function claimBunNativeLoad(canonical: string, importTarget?: string): boolean {
 	if (bunLoadedFiles.has(canonical)) return false;
-	const hasRelative = fileHasRelativeImports(canonical);
+	// Standalone top-level /nix/store/<entry> files have no sibling relative modules in the store root.
+	const hasRelative = isTopLevelNixStoreFile(canonical) ? false : fileHasRelativeImports(importTarget ?? canonical);
 	const dir = path.dirname(canonical);
 	if (hasRelative && bunLoadedRelativeDirs.has(dir)) return false;
 	bunLoadedFiles.add(canonical);
@@ -909,10 +916,16 @@ function claimBunNativeLoad(canonical: string): boolean {
 	return true;
 }
 
+interface PreclaimedBunNativePlan {
+	canonical: string;
+	importTarget?: string;
+	useBunNative: boolean;
+}
+
 async function loadExtensionModule(
 	extensionPath: string,
 	cacheToken?: ExtensionCacheToken,
-	preclaimedBunNative?: boolean,
+	preclaimed?: PreclaimedBunNativePlan,
 ) {
 	if (isCurrentCacheToken(cacheToken)) {
 		const cachedFactory = extensionCache.get(extensionPath);
@@ -921,22 +934,24 @@ async function loadExtensionModule(
 		}
 	}
 
-	const canonical = canonicalizePath(extensionPath);
+	const canonical = preclaimed?.canonical ?? canonicalizePath(extensionPath);
 
 	// Under Bun, register lazy host singletons via Bun.plugin(build.module) and load
 	// first-time extensions with Bun's native Zig TS/JS loader, skipping jiti + Babel and
 	// avoiding eager evaluation of unused host namespaces (e.g. typebox/compile, typebox/value).
 	// Reloads of an already-loaded file and sibling files sharing relative local modules fall back
 	// to jiti so moduleCache: false / extension-local isolation semantics remain identical.
-	let useBunNative = preclaimedBunNative;
+	let useBunNative = preclaimed?.useBunNative;
+	let importTarget = preclaimed?.importTarget;
 	if (useBunNative === undefined && getBunPluginApi()) {
 		if (await ensureBunHostModulesPlugin()) {
-			useBunNative = claimBunNativeLoad(canonical);
+			importTarget = resolveBunNixExtensionImportTarget(canonical);
+			useBunNative = claimBunNativeLoad(canonical, importTarget);
 		}
 	}
 	if (useBunNative) {
-		const importTarget = resolveBunNixExtensionImportTarget(canonical);
-		const mod = (await import(pathToFileURL(importTarget).href)) as { default?: unknown };
+		const target = importTarget ?? resolveBunNixExtensionImportTarget(canonical);
+		const mod = (await import(pathToFileURL(target).href)) as { default?: unknown };
 		const factory = (mod.default ?? mod) as ExtensionFactory;
 		if (typeof factory !== "function") {
 			return undefined;
@@ -1101,21 +1116,24 @@ async function loadExtensionsInternal(
 		const bunPluginReady = getBunPluginApi() ? await ensureBunHostModulesPlugin() : false;
 		const importPlans = paths.map((extPath) => {
 			const resolvedPath = resolvePath(extPath, resolvedCwd, { normalizeUnicodeSpaces: true });
-			let preclaimedBunNative = false;
+			let preclaimed: PreclaimedBunNativePlan | undefined;
 			if (bunPluginReady && !(isCurrentCacheToken(cacheToken) && extensionCache.has(resolvedPath))) {
 				try {
-					preclaimedBunNative = claimBunNativeLoad(canonicalizePath(resolvedPath));
+					const canonical = canonicalizePath(resolvedPath);
+					const importTarget = resolveBunNixExtensionImportTarget(canonical);
+					const useBunNative = claimBunNativeLoad(canonical, importTarget);
+					preclaimed = { canonical, importTarget, useBunNative };
 				} catch {
-					preclaimedBunNative = false;
+					preclaimed = undefined;
 				}
 			}
-			return { extPath, resolvedPath, preclaimedBunNative };
+			return { extPath, resolvedPath, preclaimed };
 		});
 
 		const importedModules = await Promise.all(
 			importPlans.map(async (plan) => {
 				try {
-					const factory = await loadExtensionModule(plan.resolvedPath, cacheToken, plan.preclaimedBunNative);
+					const factory = await loadExtensionModule(plan.resolvedPath, cacheToken, plan.preclaimed);
 					time(`${plan.extPath} module import`, "extensions");
 					return { factory, error: null as string | null };
 				} catch (err) {

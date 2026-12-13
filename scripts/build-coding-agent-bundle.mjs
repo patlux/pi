@@ -2,7 +2,7 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
@@ -113,12 +113,14 @@ function toSingleQuotedJsString(text) {
 		.replaceAll("\u2029", "\\u2029")}'`;
 }
 
+const PROVIDER_DATA_FILTER = /[\\/]packages[\\/]ai[\\/]dist[\\/]providers[\\/]data[\\/][^/\\]+\.json$/;
+
 const jsonParseProviderDataPlugin = {
 	name: "json-parse-provider-data",
 	setup(build) {
-		// V8 and JSC parse JSON.parse('...') ~2x faster than equivalent JS object literals
-		// (~1.1 MiB of static model catalog data across 44 providers).
-		build.onLoad({ filter: /[\\/]packages[\\/]ai[\\/]dist[\\/]providers[\\/]data[\\/][^/\\]+\.json$/ }, (args) => {
+		// Fallback for single-file builds (lazy entries): V8 and JSC parse JSON.parse('...')
+		// ~2x faster than equivalent JS object literals.
+		build.onLoad({ filter: PROVIDER_DATA_FILTER }, (args) => {
 			const raw = readFileSync(args.path, "utf8");
 			const compact = JSON.stringify(JSON.parse(raw));
 			return {
@@ -128,6 +130,48 @@ const jsonParseProviderDataPlugin = {
 		});
 	},
 };
+
+function createExternalProviderCatalogsPlugin() {
+	const catalogs = new Map();
+	return {
+		catalogs,
+		plugin: {
+			name: "external-provider-catalogs",
+			setup(build) {
+				build.onResolve({ filter: /^pi-provider-catalogs:loader$/ }, () => ({
+					namespace: "pi-provider-catalogs",
+					path: "loader",
+				}));
+				build.onLoad({ filter: /^loader$/, namespace: "pi-provider-catalogs" }, () => ({
+					contents: `
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+let loadedCatalogs;
+
+export function getProviderCatalog(name) {
+	if (!loadedCatalogs) {
+		const catalogPath = fileURLToPath(new URL("./provider-catalogs.json", import.meta.url));
+		loadedCatalogs = JSON.parse(readFileSync(catalogPath, "utf8"));
+	}
+	return loadedCatalogs[name];
+}
+`,
+					loader: "js",
+				}));
+				build.onLoad({ filter: PROVIDER_DATA_FILTER }, (args) => {
+					const name = basename(args.path, ".json");
+					const parsed = JSON.parse(readFileSync(args.path, "utf8"));
+					catalogs.set(name, parsed);
+					return {
+						contents: `import { getProviderCatalog } from "pi-provider-catalogs:loader";\nexport default getProviderCatalog(${JSON.stringify(name)});\n`,
+						loader: "js",
+					};
+				});
+			},
+		},
+	};
+}
 
 const EAGER_HIGHLIGHT_LANGUAGES = [
 	"python",
@@ -203,7 +247,7 @@ ${loaderEntries}
 	},
 };
 
-function commonBuildOptions(extraPlugins = []) {
+function commonBuildOptions(extraPlugins = [], { externalProviderCatalogs = false } = {}) {
 	return {
 		absWorkingDir: repoRoot,
 		banner,
@@ -225,7 +269,7 @@ function commonBuildOptions(extraPlugins = []) {
 			lazyJitiPlugin,
 			httpsProxyAgentNamedExportPlugin,
 			bundleHostModulesPlugin,
-			jsonParseProviderDataPlugin,
+			...(externalProviderCatalogs ? [] : [jsonParseProviderDataPlugin]),
 			...extraPlugins,
 		],
 		sourcemap: false,
@@ -288,8 +332,10 @@ for (const entry of [
 rmSync(bundleDir, { force: true, recursive: true });
 mkdirSync(bundleDir, { recursive: true });
 
+const externalProviderCatalogs = createExternalProviderCatalogsPlugin();
+
 const mainResult = await build({
-	...commonBuildOptions([lazySyncLoadersPlugin]),
+	...commonBuildOptions([externalProviderCatalogs.plugin, lazySyncLoadersPlugin], { externalProviderCatalogs: true }),
 	entryNames: "[name]",
 	entryPoints: {
 		"cli-runtime": join(codingAgentDistDir, "cli.js"),
@@ -314,9 +360,21 @@ const bedrockLoaderOutput = findContainingOutput(mainResult.metafile, "packages/
 const oauthLoaderOutput = findContainingOutput(mainResult.metafile, "packages/ai/dist/auth/oauth/load.js");
 const imageResizeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/image-resize.js");
 const configOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/config.js");
+const providerCatalogLoaderOutput = findContainingOutput(mainResult.metafile, "pi-provider-catalogs:loader");
 if (dirname(bedrockLoaderOutput) !== dirname(oauthLoaderOutput)) {
 	throw new Error("Bedrock and OAuth lazy loaders were emitted into different directories");
 }
+if (dirname(providerCatalogLoaderOutput) !== dirname(bedrockLoaderOutput)) {
+	throw new Error("Provider catalog loader was emitted into an unexpected directory");
+}
+if (externalProviderCatalogs.catalogs.size === 0) {
+	throw new Error("Expected built-in provider catalogs to be collected during bundle build");
+}
+const sortedCatalogs = Object.fromEntries(
+	Array.from(externalProviderCatalogs.catalogs.entries()).sort(([a], [b]) => a.localeCompare(b)),
+);
+const providerCatalogsJson = JSON.stringify(sortedCatalogs);
+writeFileSync(join(dirname(providerCatalogLoaderOutput), "provider-catalogs.json"), providerCatalogsJson);
 
 // These implementations are reached through variable-specifier imports or a
 // worker URL, so the main bundle cannot follow them. Emit one self-contained
@@ -438,6 +496,6 @@ writeFileSync(join(bundleDir, "cli.js"), cliLauncher);
 chmodSync(join(bundleDir, "cli.js"), 0o755);
 chmodSync(join(bundleDir, "rpc-entry.js"), 0o755);
 
-const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 1;
-const mib = (outputBytes(metafiles) + cliLauncher.length) / (1024 * 1024);
+const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 2;
+const mib = (outputBytes(metafiles) + cliLauncher.length + Buffer.byteLength(providerCatalogsJson)) / (1024 * 1024);
 console.log(`Built ${relative(repoRoot, bundleDir)} (${files} files, ${mib.toFixed(1)} MiB)`);

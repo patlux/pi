@@ -152,7 +152,6 @@ import { stripBom } from "../../utils/text.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
 import { createChatViewport } from "./chat-viewport.ts";
-import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
@@ -161,29 +160,22 @@ import { CustomEditor } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
-import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
 import { playArmin3d, playPiLogo3d, playRadius3d } from "./components/easter-egg-3d.lazy.ts";
-import { ExtensionEditorComponent } from "./components/extension-editor.ts";
-import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { FooterComponent, formatTokens } from "./components/footer.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
-import { LoginDialogComponent } from "./components/login-dialog.ts";
+import type { LoginDialogComponent } from "./components/login-dialog.ts";
 import { createMarkdownTransform } from "./components/markdown-transform.ts";
 import { createMermaidMarkdownTransformer } from "./components/mermaid.ts";
-import { ModelSelectorComponent } from "./components/model-selector.ts";
 import {
 	type AuthSelectorProvider,
 	type AuthSelectorStatus,
 	formatAuthSelectorProviderStatus,
 	formatAuthSelectorProviderType,
-	OAuthSelectorComponent,
-} from "./components/oauth-selector.ts";
+} from "./components/oauth-selector-format.ts";
 import { piLogoLines, piWordmark, supportsPiLogo } from "./components/pi-logo.ts";
-import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent } from "./components/session-selector.ts";
-import { SettingsSelectorComponent } from "./components/settings-selector.ts";
+import type { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
 import {
 	BranchSummaryStatusIndicator,
@@ -194,18 +186,13 @@ import {
 	WorkingStatusIndicator,
 } from "./components/status-indicator.ts";
 import { ThemedText } from "./components/themed-text.ts";
-import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
-import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
-import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
-import { editInExternalEditor } from "./external-editor.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchPenalty, getModelSearchText } from "./model-search.ts";
 import { ProgramResumeReporter } from "./program-resume-reporter.ts";
 import { type BlockedStatus, dialogBlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
-import { shareSession } from "./session-share.ts";
 import {
 	getAvailableThemes,
 	getAvailableThemesWithPaths,
@@ -3158,17 +3145,19 @@ export class InteractiveMode {
 	/**
 	 * Show a text input for extensions.
 	 */
-	private showExtensionInput(
+	private async showExtensionInput(
 		title: string,
 		placeholder?: string,
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
+		if (opts?.signal?.aborted) {
+			return undefined;
+		}
+		const { ExtensionInputComponent } = await import("./components/extension-input.ts");
+		if (opts?.signal?.aborted) {
+			return undefined;
+		}
 		return new Promise((resolve) => {
-			if (opts?.signal?.aborted) {
-				resolve(undefined);
-				return;
-			}
-
 			const finish = (value: string | undefined) => {
 				opts?.signal?.removeEventListener("abort", onAbort);
 				input.dispose();
@@ -3192,7 +3181,8 @@ export class InteractiveMode {
 	/**
 	 * Show a multi-line editor for extensions (with Ctrl+G support).
 	 */
-	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
+	private async showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
+		const { ExtensionEditorComponent } = await import("./components/extension-editor.ts");
 		return new Promise((resolve) => {
 			const finish = (value: string | undefined) => {
 				this.removeExtensionDialog(editor);
@@ -3456,7 +3446,7 @@ export class InteractiveMode {
 						if (action === "tree") {
 							this.showTreeSelector();
 						} else {
-							this.showUserMessageSelector();
+							this.runUiAction(this.showUserMessageSelector());
 						}
 						this.lastEscapeTime = 0;
 					} else {
@@ -3476,20 +3466,19 @@ export class InteractiveMode {
 
 		// Global debug handler on TUI (works regardless of focus)
 		this.ui.onDebug = () => this.handleDebugCommand();
-		this.defaultEditor.onAction("app.model.select", () => this.showModelSelector());
+		this.defaultEditor.onAction("app.model.select", () => this.runUiAction(this.showModelSelector()));
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
 		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
-		this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
-		this.defaultEditor.onAction(
-			"app.message.copy",
-			() => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
+		this.defaultEditor.onAction("app.editor.external", () => this.runUiAction(this.handleOpenExternalEditor()));
+		this.defaultEditor.onAction("app.message.copy", () =>
+			this.runUiAction(this.handleCopyCommand({ flashConfirmation: true, preferSelection: true })),
 		);
 		this.defaultEditor.onAction("app.message.followUp", () => this.handleFollowUp());
 		this.defaultEditor.onAction("app.message.dequeue", () => this.handleDequeue());
-		this.defaultEditor.onAction("app.session.new", () => this.handleClearCommand());
+		this.defaultEditor.onAction("app.session.new", () => this.runUiAction(this.handleClearCommand()));
 		this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
-		this.defaultEditor.onAction("app.session.fork", () => this.showUserMessageSelector());
-		this.defaultEditor.onAction("app.session.resume", () => this.showSessionSelector());
+		this.defaultEditor.onAction("app.session.fork", () => this.runUiAction(this.showUserMessageSelector()));
+		this.defaultEditor.onAction("app.session.resume", () => this.runUiAction(this.showSessionSelector()));
 
 		this.defaultEditor.onChange = (text: string) => {
 			const wasBashMode = this.isBashMode;
@@ -3574,8 +3563,8 @@ export class InteractiveMode {
 
 			// Handle commands
 			if (text === "/settings") {
-				this.showSettingsSelector();
 				this.editor.setText("");
+				await this.showSettingsSelector();
 				return;
 			}
 			if (text === "/scoped-models") {
@@ -3592,7 +3581,7 @@ export class InteractiveMode {
 			if (text === "/thinking" || text.startsWith("/thinking ")) {
 				const searchTerm = text.startsWith("/thinking ") ? text.slice(10).trim() : undefined;
 				this.editor.setText("");
-				this.handleThinkingCommand(searchTerm);
+				await this.handleThinkingCommand(searchTerm);
 				return;
 			}
 			if (text === "/export" || text.startsWith("/export ")) {
@@ -3642,8 +3631,8 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/fork") {
-				this.showUserMessageSelector();
 				this.editor.setText("");
+				await this.showUserMessageSelector();
 				return;
 			}
 			if (text === "/clone") {
@@ -3657,8 +3646,8 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/trust") {
-				this.showTrustSelector();
 				this.editor.setText("");
+				await this.showTrustSelector();
 				return;
 			}
 			if (text === "/login" || text.startsWith("/login ")) {
@@ -3668,8 +3657,8 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/logout") {
-				this.showOAuthSelector("logout");
 				this.editor.setText("");
+				await this.showOAuthSelector("logout");
 				return;
 			}
 			if (text === "/new") {
@@ -3694,8 +3683,8 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/arminsayshi") {
-				this.handleArminSaysHi();
 				this.editor.setText("");
+				await this.handleArminSaysHi();
 				return;
 			}
 			if (RADIUS_INTRO_ENABLED && text === "/radius") {
@@ -3704,13 +3693,13 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/dementedelves") {
-				this.handleDementedDelves();
 				this.editor.setText("");
+				await this.handleDementedDelves();
 				return;
 			}
 			if (text === "/resume") {
-				this.showSessionSelector();
 				this.editor.setText("");
+				await this.showSessionSelector();
 				return;
 			}
 			if (text === "/quit") {
@@ -5112,6 +5101,7 @@ export class InteractiveMode {
 	}
 
 	private async handleOpenExternalEditor(): Promise<void> {
+		const { editInExternalEditor } = await import("./external-editor.ts");
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
 		this.ui.stop();
@@ -5129,6 +5119,12 @@ export class InteractiveMode {
 			this.ui.start();
 			this.ui.requestRender(true);
 		}
+	}
+
+	private runUiAction(action: Promise<void>): void {
+		action.catch((error: unknown) => {
+			this.showError(error instanceof Error ? error.message : String(error));
+		});
 	}
 
 	// =========================================================================
@@ -5430,7 +5426,8 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private showSettingsSelector(): void {
+	private async showSettingsSelector(): Promise<void> {
+		const { SettingsSelectorComponent } = await import("./components/settings-selector.ts");
 		this.showSelector((done) => {
 			let selector: SettingsSelectorComponent | undefined;
 			const defaultProvider = this.settingsManager.getDefaultProvider();
@@ -5667,10 +5664,10 @@ export class InteractiveMode {
 		});
 	}
 
-	private handleThinkingCommand(searchTerm?: string): void {
+	private async handleThinkingCommand(searchTerm?: string): Promise<void> {
 		const availableLevels = this.session.getAvailableThinkingLevels();
 		if (!searchTerm) {
-			this.showThinkingSelector();
+			await this.showThinkingSelector();
 			return;
 		}
 
@@ -5695,7 +5692,8 @@ export class InteractiveMode {
 		}
 	}
 
-	private showThinkingSelector(): void {
+	private async showThinkingSelector(): Promise<void> {
+		const { ThinkingSelectorComponent } = await import("./components/thinking-selector.ts");
 		this.showSelector((done) => {
 			const selectLevel = (level: ThinkingLevel, persist: boolean) => {
 				this.selectThinkingLevel(level, persist);
@@ -5718,7 +5716,7 @@ export class InteractiveMode {
 
 	private async handleModelCommand(searchTerm?: string): Promise<void> {
 		if (!searchTerm) {
-			this.showModelSelector();
+			await this.showModelSelector();
 			return;
 		}
 
@@ -5729,14 +5727,14 @@ export class InteractiveMode {
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
 				this.showStatus(`Model: ${model.id}`);
-				void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
+				this.runUiAction(this.maybeWarnAboutAnthropicSubscriptionAuth(model));
 			} catch (error) {
 				this.showError(error instanceof Error ? error.message : String(error));
 			}
 			return;
 		}
 
-		this.showModelSelector(searchTerm);
+		await this.showModelSelector(searchTerm);
 	}
 
 	private async findExactModelMatch(searchTerm: string): Promise<Model<any> | undefined> {
@@ -5839,7 +5837,8 @@ export class InteractiveMode {
 		}
 	}
 
-	private showTrustSelector(): void {
+	private async showTrustSelector(): Promise<void> {
+		const { TrustSelectorComponent } = await import("./components/trust-selector.ts");
 		const cwd = this.sessionManager.getCwd();
 		const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir);
 		const savedDecision = trustStore.getEntry(cwd);
@@ -5864,7 +5863,8 @@ export class InteractiveMode {
 		});
 	}
 
-	private showModelSelector(initialSearchInput?: string): void {
+	private async showModelSelector(initialSearchInput?: string): Promise<void> {
+		const { ModelSelectorComponent } = await import("./components/model-selector.ts");
 		this.showSelector((done) => {
 			const selectModel = async (model: Model<any>, persist: boolean) => {
 				try {
@@ -6022,7 +6022,7 @@ export class InteractiveMode {
 		});
 	}
 
-	private showUserMessageSelector(): void {
+	private async showUserMessageSelector(): Promise<void> {
 		const userMessages = this.session.getUserMessagesForForking();
 
 		if (userMessages.length === 0) {
@@ -6030,6 +6030,7 @@ export class InteractiveMode {
 			return;
 		}
 
+		const { UserMessageSelectorComponent } = await import("./components/user-message-selector.ts");
 		const initialSelectedId = userMessages[userMessages.length - 1]?.entryId;
 
 		this.showSelector((done) => {
@@ -6236,7 +6237,8 @@ export class InteractiveMode {
 		});
 	}
 
-	private showSessionSelector(): void {
+	private async showSessionSelector(): Promise<void> {
+		const { SessionSelectorComponent } = await import("./components/session-selector.ts");
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
 				(onProgress, signal) =>
@@ -6390,7 +6392,7 @@ export class InteractiveMode {
 
 	private async handleLoginCommand(providerRef?: string): Promise<void> {
 		if (!providerRef) {
-			this.showLoginAuthTypeSelector();
+			await this.showLoginAuthTypeSelector();
 			return;
 		}
 
@@ -6403,12 +6405,12 @@ export class InteractiveMode {
 		if (providerOptions.length > 1) {
 			const providerIds = new Set(providerOptions.map((provider) => provider.id));
 			if (providerIds.size === 1) {
-				this.showLoginAuthTypeSelector(providerOptions);
+				await this.showLoginAuthTypeSelector(providerOptions);
 				return;
 			}
 		}
 
-		this.showLoginProviderSelector(undefined, providerRef);
+		await this.showLoginProviderSelector(undefined, providerRef);
 	}
 
 	/** `onBack` reopens the selector the login was started from when the user cancels it. */
@@ -6418,11 +6420,11 @@ export class InteractiveMode {
 		} else if (providerOption.method?.login) {
 			await this.showApiKeyLoginDialog(providerOption.id, providerOption.name, onBack);
 		} else {
-			this.showAmbientAuthDialog(providerOption, onBack);
+			await this.showAmbientAuthDialog(providerOption, onBack);
 		}
 	}
 
-	private showLoginAuthTypeSelector(providerOptions?: AuthSelectorProvider[]): void {
+	private async showLoginAuthTypeSelector(providerOptions?: AuthSelectorProvider[]): Promise<void> {
 		// The top-level selector offers Radius directly, as its last option.
 		const radiusOption = providerOptions
 			? undefined
@@ -6454,11 +6456,15 @@ export class InteractiveMode {
 		if (providerOptions && options.length === 1) {
 			const providerOption = providerOptions[0];
 			if (providerOption) {
-				void this.startProviderLogin(providerOption);
+				await this.startProviderLogin(providerOption);
 			}
 			return;
 		}
 
+		const createLoginMenuSelector =
+			radiusLabel && radiusText
+				? (await import("./components/radius-login-selector.ts")).createLoginMenuSelector
+				: undefined;
 		const title = providerOptions?.[0]
 			? `Select authentication method for ${providerOptions[0].name}:`
 			: "Select authentication method:";
@@ -6466,25 +6472,31 @@ export class InteractiveMode {
 			const onSelect = (option: string) => {
 				done();
 				if (radiusOption && option === radiusLabel) {
-					void this.startProviderLogin(radiusOption, () => this.showLoginAuthTypeSelector());
+					this.runUiAction(
+						this.startProviderLogin(radiusOption, () => this.runUiAction(this.showLoginAuthTypeSelector())),
+					);
 					return;
 				}
 				const authType = option === subscriptionLabel ? "oauth" : "api_key";
 				if (providerOptions) {
 					const providerOption = providerOptions.find((provider) => provider.authType === authType);
 					if (providerOption) {
-						void this.startProviderLogin(providerOption, () => this.showLoginAuthTypeSelector(providerOptions));
+						this.runUiAction(
+							this.startProviderLogin(providerOption, () =>
+								this.runUiAction(this.showLoginAuthTypeSelector(providerOptions)),
+							),
+						);
 					}
 					return;
 				}
-				this.showLoginProviderSelector(authType);
+				this.runUiAction(this.showLoginProviderSelector(authType));
 			};
 			const onCancel = () => {
 				done();
 				this.ui.requestRender();
 			};
 			const selector =
-				radiusLabel && radiusText
+				createLoginMenuSelector && radiusLabel && radiusText
 					? createLoginMenuSelector(
 							this.ui,
 							title,
@@ -6498,7 +6510,10 @@ export class InteractiveMode {
 		});
 	}
 
-	private showLoginProviderSelector(authType?: AuthSelectorProvider["authType"], initialSearchInput?: string): void {
+	private async showLoginProviderSelector(
+		authType?: AuthSelectorProvider["authType"],
+		initialSearchInput?: string,
+	): Promise<void> {
 		const providerOptions = this.getLoginProviderOptions(authType);
 		if (providerOptions.length === 0) {
 			const message =
@@ -6511,6 +6526,7 @@ export class InteractiveMode {
 			return;
 		}
 
+		const { OAuthSelectorComponent } = await import("./components/oauth-selector.ts");
 		this.showSelector((done) => {
 			const selector = new OAuthSelectorComponent(
 				"login",
@@ -6526,13 +6542,13 @@ export class InteractiveMode {
 					}
 
 					await this.startProviderLogin(providerOption, () =>
-						this.showLoginProviderSelector(authType, initialSearchInput),
+						this.runUiAction(this.showLoginProviderSelector(authType, initialSearchInput)),
 					);
 				},
 				() => {
 					done();
 					if (authType) {
-						this.showLoginAuthTypeSelector();
+						this.runUiAction(this.showLoginAuthTypeSelector());
 					} else {
 						this.ui.requestRender();
 					}
@@ -6546,7 +6562,7 @@ export class InteractiveMode {
 
 	private async showOAuthSelector(mode: "login" | "logout"): Promise<void> {
 		if (mode === "login") {
-			this.showLoginAuthTypeSelector();
+			await this.showLoginAuthTypeSelector();
 			return;
 		}
 
@@ -6564,6 +6580,7 @@ export class InteractiveMode {
 			return;
 		}
 
+		const { OAuthSelectorComponent } = await import("./components/oauth-selector.ts");
 		this.showSelector((done) => {
 			const selector = new OAuthSelectorComponent(
 				mode,
@@ -6714,7 +6731,8 @@ export class InteractiveMode {
 			.finally(() => clearTimeout(timeout));
 	}
 
-	private showAmbientAuthDialog(providerOption: AuthSelectorProvider, onBack?: () => void): void {
+	private async showAmbientAuthDialog(providerOption: AuthSelectorProvider, onBack?: () => void): Promise<void> {
+		const { LoginDialogComponent } = await import("./components/login-dialog.ts");
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
@@ -6747,6 +6765,7 @@ export class InteractiveMode {
 	}
 
 	private async showApiKeyLoginDialog(providerId: string, providerName: string, onBack?: () => void): Promise<void> {
+		const { LoginDialogComponent } = await import("./components/login-dialog.ts");
 		const previousModel = this.session.model;
 
 		const dialog = new LoginDialogComponent(
@@ -6895,6 +6914,7 @@ export class InteractiveMode {
 	}
 
 	private async showLoginDialog(providerId: string, providerName: string, onBack?: () => void): Promise<void> {
+		const { LoginDialogComponent } = await import("./components/login-dialog.ts");
 		const previousModel = this.session.model;
 		// A provider's own sign-in wording (e.g. "Sign in with ChatGPT") replaces the generic "Login to <provider>".
 		const loginLabel = this.session.modelRuntime.getProvider(providerId)?.auth.oauth?.loginLabel;
@@ -7170,6 +7190,7 @@ export class InteractiveMode {
 	}
 
 	private async handleShareCommand(): Promise<void> {
+		const { shareSession } = await import("./session-share.ts");
 		await shareSession({
 			session: this.session,
 			ui: this.ui,
@@ -7535,8 +7556,9 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private handleArminSaysHi(): void {
+	private async handleArminSaysHi(): Promise<void> {
 		if (playArmin3d(this.renderer)) return;
+		const { ArminComponent } = await import("./components/armin.ts");
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new ArminComponent(this.ui));
 		this.ui.requestRender();
@@ -7554,7 +7576,8 @@ export class InteractiveMode {
 		});
 	}
 
-	private handleDementedDelves(): void {
+	private async handleDementedDelves(): Promise<void> {
+		const { EarendilAnnouncementComponent } = await import("./components/earendil-announcement.ts");
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new EarendilAnnouncementComponent());
 		this.ui.requestRender();

@@ -1,4 +1,5 @@
-import { homedir } from "os";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "fs";
+import { homedir, tmpdir } from "os";
 import { join, resolve } from "path";
 import { describe, expect, it } from "vitest";
 import type { ResourceDiagnostic } from "../src/core/diagnostics.ts";
@@ -427,6 +428,74 @@ describe("skills", () => {
 			expect(skillMap.get("calendar")?.sourceInfo.source).toBe("first");
 			expect(collisionWarnings).toHaveLength(1);
 			expect(collisionWarnings[0].message).toContain("name collision");
+		});
+	});
+
+	describe("frontmatter index cache", () => {
+		it("caches parsed frontmatter across loads, invalidates on edit, and respects PI_DISABLE_SKILL_CACHE", () => {
+			const tmpRoot = mkdtempSync(join(tmpdir(), "pi-skills-cache-test-"));
+			const prevXdgCache = process.env.XDG_CACHE_HOME;
+			const prevDisable = process.env.PI_DISABLE_SKILL_CACHE;
+			try {
+				const cacheDir = join(tmpRoot, "cache");
+				const skillsDir = join(tmpRoot, "skills");
+				const skillDir = join(skillsDir, "cached-skill");
+				const skillFile = join(skillDir, "SKILL.md");
+				mkdirSync(skillDir, { recursive: true });
+				writeFileSync(
+					skillFile,
+					"---\nname: cached-skill\ndescription: First cached description\n---\n\n# Body\n",
+					"utf-8",
+				);
+
+				process.env.XDG_CACHE_HOME = cacheDir;
+				delete process.env.PI_DISABLE_SKILL_CACHE;
+
+				const first = loadSkillsFromDir({ dir: skillsDir, source: "user" });
+				expect(first.skills).toHaveLength(1);
+				expect(first.skills[0]?.description).toBe("First cached description");
+				expect(first.skills[0]?.sourceInfo.scope).toBe("user");
+
+				const cacheFile = join(cacheDir, "pi-skills-index-v1.json");
+				expect(existsSync(cacheFile)).toBe(true);
+				const cacheMtimeBefore = statSync(cacheFile).mtimeMs;
+
+				// Warm hit: returns fresh sourceInfo for different source without rewriting cache file.
+				const second = loadSkillsFromDir({ dir: skillsDir, source: "project" });
+				expect(second.skills).toHaveLength(1);
+				expect(second.skills[0]?.description).toBe("First cached description");
+				expect(second.skills[0]?.sourceInfo.scope).toBe("project");
+				expect(statSync(cacheFile).mtimeMs).toBe(cacheMtimeBefore);
+
+				// Modify the file: cache must invalidate and return updated description + warning.
+				writeFileSync(
+					skillFile,
+					"---\nname: Invalid_Name\ndescription: Updated cached description\n---\n\n# Body\n",
+					"utf-8",
+				);
+				const third = loadSkillsFromDir({ dir: skillsDir, source: "user" });
+				expect(third.skills).toHaveLength(1);
+				expect(third.skills[0]?.name).toBe("Invalid_Name");
+				expect(third.skills[0]?.description).toBe("Updated cached description");
+				expect(third.diagnostics.some((d) => d.message.includes("invalid characters"))).toBe(true);
+
+				// Warm hit preserves warnings too.
+				const fourth = loadSkillsFromDir({ dir: skillsDir, source: "user" });
+				expect(fourth.diagnostics.some((d) => d.message.includes("invalid characters"))).toBe(true);
+
+				// PI_DISABLE_SKILL_CACHE=1 bypasses cache read/write.
+				rmSync(cacheFile, { force: true });
+				process.env.PI_DISABLE_SKILL_CACHE = "1";
+				const uncached = loadSkillsFromDir({ dir: skillsDir, source: "user" });
+				expect(uncached.skills).toHaveLength(1);
+				expect(existsSync(cacheFile)).toBe(false);
+			} finally {
+				if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+				else process.env.XDG_CACHE_HOME = prevXdgCache;
+				if (prevDisable === undefined) delete process.env.PI_DISABLE_SKILL_CACHE;
+				else process.env.PI_DISABLE_SKILL_CACHE = prevDisable;
+				rmSync(tmpRoot, { recursive: true, force: true });
+			}
 		});
 	});
 });

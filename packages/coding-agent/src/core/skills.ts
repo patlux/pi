@@ -1,5 +1,19 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "fs";
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	rmSync,
+	type Stats,
+	statSync,
+	writeFileSync,
+} from "fs";
 import ignore from "ignore";
+import { homedir } from "os";
 import { basename, dirname, join, relative, resolve, sep } from "path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { parseFrontmatterOnly } from "../utils/frontmatter.ts";
@@ -45,6 +59,110 @@ function prefixIgnorePattern(line: string, prefix: string): string | null {
 }
 
 const SKILL_HEAD_BUFFER = Buffer.allocUnsafe(4096);
+const SKILL_CACHE_VERSION = 1;
+const SKILL_CACHE_MAX_ENTRIES = 2000;
+
+interface CachedSkillRecord {
+	name: string;
+	description: string;
+	disableModelInvocation: boolean;
+}
+
+interface SkillCacheEntry {
+	mtimeMs: number;
+	ctimeMs: number;
+	size: number;
+	ino: number;
+	skill: CachedSkillRecord | null;
+	warningMessages: string[];
+}
+
+interface SkillIndexCache {
+	path: string | undefined;
+	entries: Map<string, SkillCacheEntry>;
+	dirty: boolean;
+}
+
+function getSkillCachePath(): string | undefined {
+	if (process.env.PI_DISABLE_SKILL_CACHE === "1") return undefined;
+	const xdgCache = process.env.XDG_CACHE_HOME?.trim();
+	const cacheDir = xdgCache ? xdgCache : join(homedir(), ".cache");
+	return join(cacheDir, "pi-skills-index-v1.json");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSkillCacheEntry(value: unknown): value is SkillCacheEntry {
+	if (!isRecord(value)) return false;
+	if (
+		typeof value.mtimeMs !== "number" ||
+		typeof value.ctimeMs !== "number" ||
+		typeof value.size !== "number" ||
+		typeof value.ino !== "number" ||
+		!Array.isArray(value.warningMessages) ||
+		!value.warningMessages.every((msg) => typeof msg === "string")
+	) {
+		return false;
+	}
+	if (value.skill === null) return true;
+	if (!isRecord(value.skill)) return false;
+	return (
+		typeof value.skill.name === "string" &&
+		typeof value.skill.description === "string" &&
+		typeof value.skill.disableModelInvocation === "boolean"
+	);
+}
+
+function openSkillIndexCache(): SkillIndexCache {
+	const cachePath = getSkillCachePath();
+	const entries = new Map<string, SkillCacheEntry>();
+	if (!cachePath) {
+		return { path: undefined, entries, dirty: false };
+	}
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf-8"));
+		if (isRecord(parsed) && parsed.version === SKILL_CACHE_VERSION && isRecord(parsed.entries)) {
+			for (const [filePath, entry] of Object.entries(parsed.entries)) {
+				if (isSkillCacheEntry(entry)) {
+					entries.set(filePath, entry);
+				}
+			}
+		}
+	} catch {
+		// Cache miss or corrupted file: start fresh and rewrite on dirty flush.
+	}
+	return { path: cachePath, entries, dirty: false };
+}
+
+function flushSkillIndexCache(cache: SkillIndexCache): void {
+	if (!cache.dirty || !cache.path) return;
+	// Trim oldest entries first to keep the index bounded.
+	while (cache.entries.size > SKILL_CACHE_MAX_ENTRIES) {
+		const oldestKey = cache.entries.keys().next().value;
+		if (oldestKey === undefined) break;
+		cache.entries.delete(oldestKey);
+	}
+	const payload = JSON.stringify({
+		version: SKILL_CACHE_VERSION,
+		entries: Object.fromEntries(cache.entries),
+	});
+	const cacheDir = dirname(cache.path);
+	const tmpPath = `${cache.path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+	try {
+		mkdirSync(cacheDir, { recursive: true });
+		writeFileSync(tmpPath, payload, { encoding: "utf-8", mode: 0o644 });
+		renameSync(tmpPath, cache.path);
+		cache.dirty = false;
+	} catch {
+		try {
+			rmSync(tmpPath, { force: true });
+		} catch {
+			// Best-effort cleanup
+		}
+	}
+}
 
 function readSkillHead(filePath: string): string {
 	const fd = openSync(filePath, "r");
@@ -192,7 +310,12 @@ function createSkillSourceInfo(filePath: string, baseDir: string, source: string
  */
 export function loadSkillsFromDir(options: LoadSkillsFromDirOptions): LoadSkillsResult {
 	const { dir, source } = options;
-	return loadSkillsFromDirInternal(dir, source, true);
+	const cache = openSkillIndexCache();
+	try {
+		return loadSkillsFromDirInternal(dir, source, true, undefined, undefined, cache);
+	} finally {
+		flushSkillIndexCache(cache);
+	}
 }
 
 function loadSkillsFromDirInternal(
@@ -201,6 +324,7 @@ function loadSkillsFromDirInternal(
 	includeRootFiles: boolean,
 	ignoreMatcher?: IgnoreMatcher,
 	rootDir?: string,
+	cache?: SkillIndexCache,
 ): LoadSkillsResult {
 	const skills: Skill[] = [];
 	const diagnostics: ResourceDiagnostic[] = [];
@@ -226,9 +350,11 @@ function loadSkillsFromDirInternal(
 			const fullPath = join(dir, entry.name);
 
 			let isFile = entry.isFile();
+			let fileStats: Stats | undefined;
 			if (entry.isSymbolicLink()) {
 				try {
-					isFile = statSync(fullPath).isFile();
+					fileStats = statSync(fullPath);
+					isFile = fileStats.isFile();
 				} catch {
 					continue;
 				}
@@ -239,7 +365,7 @@ function loadSkillsFromDirInternal(
 				continue;
 			}
 
-			const result = loadSkillFromFile(fullPath, source);
+			const result = loadSkillFromFile(fullPath, source, fileStats, cache);
 			if (result.skill) {
 				skills.push(result.skill);
 			}
@@ -262,11 +388,13 @@ function loadSkillsFromDirInternal(
 			// For symlinks, check if they point to a directory and follow them
 			let isDirectory = entry.isDirectory();
 			let isFile = entry.isFile();
+			let fileStats: Stats | undefined;
 			if (entry.isSymbolicLink()) {
 				try {
 					const stats = statSync(fullPath);
 					isDirectory = stats.isDirectory();
 					isFile = stats.isFile();
+					if (isFile) fileStats = stats;
 				} catch {
 					// Broken symlink, skip it
 					continue;
@@ -280,7 +408,7 @@ function loadSkillsFromDirInternal(
 			}
 
 			if (isDirectory) {
-				const subResult = loadSkillsFromDirInternal(fullPath, source, false, ig, root);
+				const subResult = loadSkillsFromDirInternal(fullPath, source, false, ig, root, cache);
 				skills.push(...subResult.skills);
 				diagnostics.push(...subResult.diagnostics);
 				continue;
@@ -290,7 +418,7 @@ function loadSkillsFromDirInternal(
 				continue;
 			}
 
-			const result = loadSkillFromFile(fullPath, source);
+			const result = loadSkillFromFile(fullPath, source, fileStats, cache);
 			if (result.skill) {
 				skills.push(result.skill);
 			}
@@ -304,9 +432,66 @@ function loadSkillsFromDirInternal(
 function loadSkillFromFile(
 	filePath: string,
 	source: string,
+	existingStats?: Stats,
+	cache?: SkillIndexCache,
 ): { skill: Skill | null; diagnostics: ResourceDiagnostic[] } {
 	const diagnostics: ResourceDiagnostic[] = [];
 	const isDeclaredSkill = basename(filePath) === "SKILL.md";
+	const skillDir = dirname(filePath);
+
+	let fileStats = existingStats;
+	if (cache?.path) {
+		if (!fileStats) {
+			try {
+				fileStats = statSync(filePath);
+			} catch {
+				// Fall through to readSkillHead so the read error diagnostic matches uncached behavior.
+			}
+		}
+		if (fileStats) {
+			const cached = cache.entries.get(filePath);
+			if (
+				cached &&
+				cached.mtimeMs === fileStats.mtimeMs &&
+				cached.ctimeMs === fileStats.ctimeMs &&
+				cached.size === fileStats.size &&
+				cached.ino === fileStats.ino
+			) {
+				for (const message of cached.warningMessages) {
+					diagnostics.push({ type: "warning", message, path: filePath });
+				}
+				if (!cached.skill) {
+					return { skill: null, diagnostics };
+				}
+				return {
+					skill: {
+						name: cached.skill.name,
+						description: cached.skill.description,
+						filePath,
+						baseDir: skillDir,
+						sourceInfo: createSkillSourceInfo(filePath, skillDir, source),
+						disableModelInvocation: cached.skill.disableModelInvocation,
+					},
+					diagnostics,
+				};
+			}
+		}
+	}
+
+	const storeInCache = (cachedSkill: CachedSkillRecord | null) => {
+		if (!cache?.path || !fileStats) return;
+		const warningMessages = diagnostics.map((d) => d.message);
+		cache.entries.delete(filePath);
+		cache.entries.set(filePath, {
+			mtimeMs: fileStats.mtimeMs,
+			ctimeMs: fileStats.ctimeMs,
+			size: fileStats.size,
+			ino: fileStats.ino,
+			skill: cachedSkill,
+			warningMessages,
+		});
+		cache.dirty = true;
+	};
 
 	let rawContent: string;
 	try {
@@ -325,16 +510,17 @@ function loadSkillFromFile(
 			const message = error instanceof Error ? error.message : "failed to parse skill file";
 			diagnostics.push({ type: "warning", message, path: filePath });
 		}
+		storeInCache(null);
 		return { skill: null, diagnostics };
 	}
 
 	const description = frontmatter.description;
 	const hasDescription = typeof description === "string" && description.trim() !== "";
 	if (!isDeclaredSkill && !hasDescription) {
+		storeInCache(null);
 		return { skill: null, diagnostics };
 	}
 
-	const skillDir = dirname(filePath);
 	const parentDirName = basename(skillDir);
 
 	// Validate description
@@ -355,17 +541,27 @@ function loadSkillFromFile(
 
 	// Still load the skill even with warnings, unless description is missing or empty.
 	if (!hasDescription) {
+		storeInCache(null);
 		return { skill: null, diagnostics };
 	}
 
+	const flatName = copyString(name);
+	const flatDescription = copyString(description);
+	const disableModelInvocation = frontmatter["disable-model-invocation"] === true;
+	storeInCache({
+		name: flatName,
+		description: flatDescription,
+		disableModelInvocation,
+	});
+
 	return {
 		skill: {
-			name: copyString(name),
-			description: copyString(description),
+			name: flatName,
+			description: flatDescription,
 			filePath,
 			baseDir: skillDir,
 			sourceInfo: createSkillSourceInfo(filePath, skillDir, source),
-			disableModelInvocation: frontmatter["disable-model-invocation"] === true,
+			disableModelInvocation,
 		},
 		diagnostics,
 	};
@@ -487,48 +683,68 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 		}
 	}
 
-	if (includeDefaults) {
-		addSkills(loadSkillsFromDirInternal(join(resolvedAgentDir, "skills"), "user", true));
-		addSkills(loadSkillsFromDirInternal(resolve(resolvedCwd, CONFIG_DIR_NAME, "skills"), "project", true));
-	}
-
-	const userSkillsDir = join(resolvedAgentDir, "skills");
-	const projectSkillsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "skills");
-
-	const getSource = (resolvedPath: string): "user" | "project" | "path" => {
-		if (!includeDefaults) {
-			if (isPathWithin(userSkillsDir, resolvedPath)) return "user";
-			if (isPathWithin(projectSkillsDir, resolvedPath)) return "project";
-		}
-		return "path";
-	};
-
-	for (const rawPath of skillPaths) {
-		const resolvedPath = resolvePath(rawPath, resolvedCwd, { trim: true });
-		if (!existsSync(resolvedPath)) {
-			allDiagnostics.push({ type: "warning", message: "skill path does not exist", path: resolvedPath });
-			continue;
+	const cache = openSkillIndexCache();
+	try {
+		if (includeDefaults) {
+			addSkills(
+				loadSkillsFromDirInternal(join(resolvedAgentDir, "skills"), "user", true, undefined, undefined, cache),
+			);
+			addSkills(
+				loadSkillsFromDirInternal(
+					resolve(resolvedCwd, CONFIG_DIR_NAME, "skills"),
+					"project",
+					true,
+					undefined,
+					undefined,
+					cache,
+				),
+			);
 		}
 
-		try {
-			const stats = statSync(resolvedPath);
-			const source = getSource(resolvedPath);
-			if (stats.isDirectory()) {
-				addSkills(loadSkillsFromDirInternal(resolvedPath, source, true));
-			} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
-				const result = loadSkillFromFile(resolvedPath, source);
-				if (result.skill) {
-					addSkills({ skills: [result.skill], diagnostics: result.diagnostics });
-				} else {
-					allDiagnostics.push(...result.diagnostics);
-				}
-			} else {
-				allDiagnostics.push({ type: "warning", message: "skill path is not a markdown file", path: resolvedPath });
+		const userSkillsDir = join(resolvedAgentDir, "skills");
+		const projectSkillsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "skills");
+
+		const getSource = (resolvedPath: string): "user" | "project" | "path" => {
+			if (!includeDefaults) {
+				if (isPathWithin(userSkillsDir, resolvedPath)) return "user";
+				if (isPathWithin(projectSkillsDir, resolvedPath)) return "project";
 			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "failed to read skill path";
-			allDiagnostics.push({ type: "warning", message, path: resolvedPath });
+			return "path";
+		};
+
+		for (const rawPath of skillPaths) {
+			const resolvedPath = resolvePath(rawPath, resolvedCwd, { trim: true });
+			if (!existsSync(resolvedPath)) {
+				allDiagnostics.push({ type: "warning", message: "skill path does not exist", path: resolvedPath });
+				continue;
+			}
+
+			try {
+				const stats = statSync(resolvedPath);
+				const source = getSource(resolvedPath);
+				if (stats.isDirectory()) {
+					addSkills(loadSkillsFromDirInternal(resolvedPath, source, true, undefined, undefined, cache));
+				} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
+					const result = loadSkillFromFile(resolvedPath, source, stats, cache);
+					if (result.skill) {
+						addSkills({ skills: [result.skill], diagnostics: result.diagnostics });
+					} else {
+						allDiagnostics.push(...result.diagnostics);
+					}
+				} else {
+					allDiagnostics.push({
+						type: "warning",
+						message: "skill path is not a markdown file",
+						path: resolvedPath,
+					});
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "failed to read skill path";
+				allDiagnostics.push({ type: "warning", message, path: resolvedPath });
+			}
 		}
+	} finally {
+		flushSkillIndexCache(cache);
 	}
 
 	return {
